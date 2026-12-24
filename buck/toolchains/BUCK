@@ -1,0 +1,5 @@
+load("@root//buck/config:backend.bzl", "COMPILER")
+load(":clang.bzl", "default_toolchains")
+load(":gcc.bzl", "gcc_toolchains")
+
+{"clang": default_toolchains, "gcc": gcc_toolchains}[COMPILER](standard = "20")

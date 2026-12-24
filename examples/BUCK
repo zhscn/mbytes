@@ -1,0 +1,9 @@
+load("@rules_cppm//:defs.bzl", "cxx_module_binary")
+
+cxx_module_binary(
+    name = "receive",
+    srcs = ["receive.cc"],
+    deps = ["//:mbytes"],
+)
+
+sh_test(name = "example", test = ":receive")
