@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <folly/io/IOBuf.h>
+#include <folly/io/IOBufQueue.h>
 #include <memory>
 #include <ranges>
 #include <string_view>
@@ -60,6 +61,24 @@ bool send_frame(socket_type &socket, std::shared_ptr<const folly::IOBuf> owner,
   return true;
 }
 
+// Keep the queue unchanged from preallocate until the receive completes.
+struct queue_sink {
+  folly::IOBufQueue queue;
+  mbytes::mutable_byte_span pending;
+  mbytes::mutable_byte_span prepare(std::size_t minimum) {
+    auto [base, size] = queue.preallocate(minimum, minimum);
+    return pending = {static_cast<std::byte *>(base), size};
+  }
+  mbytes::mutable_byte_span writable_tail() { return pending; }
+  bool commit(std::size_t n) {
+    if (n > pending.size())
+      return false;
+    queue.postallocate(n);
+    pending = {};
+    return true;
+  }
+};
+
 int main() {
   asio::io_context ctx;
   socket_type tx(ctx), rx(ctx);
@@ -71,18 +90,23 @@ int main() {
   bool sent = false;
   if (!send_frame(tx, std::move(packet), sent))
     return 1;
-  auto buffer = mbytes::bytes_mut::allocate(5);
-  auto tail = buffer.writable_tail();
+  queue_sink sink;
+  mbytes::writer_ref writer(sink);
+  auto tail = writer.prepare(5);
+  if (tail.empty())
+    return 1;
   bool received = false;
-  asio::async_read(
-      rx, asio::buffer(tail.data(), tail.size()),
-      [&](auto ec, auto n) { received = !ec && buffer.commit(n); });
+  asio::async_read(rx, asio::buffer(tail.data(), 5), [&](auto ec, auto n) {
+    received = !ec && writer.commit(n);
+  });
   ctx.run();
-  auto result = std::move(buffer).freeze();
-  return sent && received &&
-                 mbytes::compare(
-                     mbytes::make_cursor(result),
-                     mbytes::make_cursor(std::string_view{"abcde"})) == 0
+  auto result = sink.queue.move();
+  if (!sent || !received || !result)
+    return 1;
+  auto input = mbytes::from_chunks(
+      *result, [](folly::ByteRange b) { return mbytes::as_byte_span(b); });
+  return mbytes::compare(input,
+                         mbytes::make_cursor(std::string_view{"abcde"})) == 0
              ? 0
              : 1;
 }

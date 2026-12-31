@@ -2,13 +2,19 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <memory_resource>
 #include <span>
 #include <utility>
 
 import mbytes;
 
 int main() {
-  mbytes::buffer_pool pool(1, 4096);
+  // Keep the backing store and its resource alive through both completions.
+  alignas(64) std::array<std::byte, 4096> storage;
+  std::pmr::monotonic_buffer_resource arena(storage.data(), storage.size(),
+                                            std::pmr::null_memory_resource());
+  auto slab = mbytes::bytes_mut::allocate(storage.size(), arena, 64);
+  mbytes::buffer_pool pool(std::move(slab), 4096);
   auto slot = pool.try_acquire();
   if (!slot)
     return 1;

@@ -2,6 +2,7 @@ module;
 #include <algorithm>
 #include <cstddef>
 #include <limits>
+#include <memory_resource>
 #include <span>
 #include <utility>
 
@@ -77,12 +78,18 @@ buffer_chain buffer_chain::split_to(std::size_t n) {
   return prefix;
 }
 
-bytes buffer_chain::coalesce() const {
+bytes buffer_chain::coalesce_impl(std::pmr::memory_resource *resource) const {
   if (empty())
     return {};
-  if (count_ == 1)
-    return segments().front();
-  auto dest = bytes_mut::allocate(size_);
+  auto joined = segments().front();
+  for (const auto &part : segments().subspan(1)) {
+    if (!joined.try_extend(part))
+      break;
+  }
+  if (joined.size() == size_)
+    return joined;
+  auto dest = resource ? bytes_mut::allocate(size_, *resource)
+                       : bytes_mut::allocate(size_);
   for (auto &segment : segments())
     (void)dest.append(segment.view());
   return std::move(dest).freeze();

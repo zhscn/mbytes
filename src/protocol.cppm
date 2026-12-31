@@ -45,6 +45,27 @@ concept byte_sink = requires(S &out, std::size_t n) {
   { out.commit(n) } -> std::same_as<bool>;
 };
 
+// A stream can consume its current chunk but may have no way to rewind.
+template <class C>
+concept byte_input =
+    byte_cursor<C> || requires(C &c, const C &input, std::size_t n) {
+      { input.chunk() } -> std::same_as<byte_span>;
+      { c.consume(n) } -> std::same_as<bool>;
+    };
+
+// Reserve contiguous space for one field. A short window stays uncommitted.
+template <byte_sink S>
+[[nodiscard]] mutable_byte_span prepare(S &out, std::size_t minimum) {
+  mutable_byte_span space;
+  if constexpr (requires {
+                  { out.prepare(minimum) } -> std::same_as<mutable_byte_span>;
+                })
+    space = out.prepare(minimum);
+  else
+    space = out.writable_tail();
+  return space.size() >= minimum ? space : mutable_byte_span{};
+}
+
 template <class R>
 concept byte_range =
     std::ranges::contiguous_range<R> && std::ranges::sized_range<R> &&
@@ -115,21 +136,77 @@ public:
   }
 };
 
+// An input iterator can overwrite its scratch buffer on increment. Keep the
+// iterator at the current descriptor until the last byte has been consumed.
+template <class I, class S, class F> class input_chunks {
+  I current_;
+  S end_;
+  [[no_unique_address]] F project_;
+  std::size_t offset_ = 0;
+
+  void skip_empty() {
+    while (current_ != end_ && chunk().empty())
+      ++current_;
+  }
+
+public:
+  input_chunks(I first, S last, F project)
+      : current_(std::move(first)), end_(std::move(last)),
+        project_(std::move(project)) {
+    skip_empty();
+  }
+  input_chunks(input_chunks &&) = default;
+  input_chunks(const input_chunks &) = delete;
+
+  byte_span chunk() const {
+    if (current_ == end_)
+      return {};
+    return std::invoke(project_, *current_).subspan(offset_);
+  }
+
+  [[nodiscard]] bool consume(std::size_t n) {
+    const auto size = chunk().size();
+    if (n > size)
+      return false;
+    if (n && n == size) {
+      offset_ = 0;
+      ++current_;
+      skip_empty();
+    } else {
+      offset_ += n;
+    }
+    return true;
+  }
+};
+
+template <byte_input C> void consume_chunk(C &input, std::size_t n) {
+  if constexpr (byte_cursor<C>)
+    (void)input.advance(n);
+  else
+    (void)input.consume(n);
+}
+
 template <class T>
 concept integer = std::unsigned_integral<T> && !std::same_as<T, bool>;
 } // namespace mbytes::detail
 
 export namespace mbytes {
-// The projection must refer to storage that survives iterator movement and
-// cursor copies. Requiring a span result rejects accidental owning temporaries.
-template <std::ranges::forward_range R, class F = detail::project_bytes>
-  requires std::ranges::borrowed_range<R> && std::copyable<F> &&
+// Forward ranges provide stable payloads across copies and increments.
+// Single-pass ranges only have to keep the current payload stable.
+template <std::ranges::input_range R, class F = detail::project_bytes>
+  requires std::ranges::borrowed_range<R> &&
+           (std::ranges::forward_range<R> ? std::copyable<F>
+                                          : std::move_constructible<F>) &&
            std::same_as<std::invoke_result_t<const F &,
                                              std::ranges::range_reference_t<R>>,
                         byte_span>
 [[nodiscard]] auto from_chunks(R &&parts, F project = {}) {
-  return detail::chunk_cursor(std::ranges::begin(parts),
-                              std::ranges::end(parts), std::move(project));
+  if constexpr (std::ranges::forward_range<R>)
+    return detail::chunk_cursor(std::ranges::begin(parts),
+                                std::ranges::end(parts), std::move(project));
+  else
+    return detail::input_chunks(std::ranges::begin(parts),
+                                std::ranges::end(parts), std::move(project));
 }
 
 template <forward_byte_cursor C>
@@ -164,16 +241,16 @@ template <forward_byte_cursor C> [[nodiscard]] auto chunks(C input) {
 }
 
 // Consume accepted chunks and return the position of the first rejected one.
-template <forward_byte_cursor C, class F>
+template <byte_input C, class F>
   requires std::invocable<F &, const byte_span &> &&
            std::convertible_to<std::invoke_result_t<F &, const byte_span &>,
                                bool>
 C for_each_chunk_while(C input, F &&accept) {
-  while (!input.chunk().empty()) {
+  for (;;) {
     const auto part = input.chunk();
-    if (!std::invoke(accept, part))
+    if (part.empty() || !std::invoke(accept, part))
       break;
-    (void)input.advance(part.size());
+    detail::consume_chunk(input, part.size());
   }
   return input;
 }
@@ -274,13 +351,46 @@ public:
   return input.read_exact(out);
 }
 
-template <byte_cursor C, byte_sink S> std::size_t copy_to(C &input, S &output) {
+// Borrow the sink and dispatch only the operations used by the encoder.
+class writer_ref {
+  struct operations {
+    mutable_byte_span (*tail)(void *);
+    mutable_byte_span (*prepare)(void *, std::size_t);
+    bool (*commit)(void *, std::size_t);
+  };
+  template <class S>
+  static constexpr operations table{
+      [](void *p) { return static_cast<S *>(p)->writable_tail(); },
+      [](void *p, std::size_t n) {
+        return mbytes::prepare(*static_cast<S *>(p), n);
+      },
+      [](void *p, std::size_t n) { return static_cast<S *>(p)->commit(n); }};
+  void *state_;
+  const operations *ops_;
+
+public:
+  template <class S>
+    requires(!std::same_as<S, writer_ref> && !std::is_const_v<S> &&
+             byte_sink<S>)
+  explicit writer_ref(S &s) noexcept
+      : state_(std::addressof(s)), ops_(&table<S>) {}
+  writer_ref(const writer_ref &) = delete;
+  writer_ref(writer_ref &&) = default;
+
+  [[nodiscard]] mutable_byte_span writable_tail() { return ops_->tail(state_); }
+  [[nodiscard]] mutable_byte_span prepare(std::size_t minimum) {
+    return ops_->prepare(state_, minimum);
+  }
+  [[nodiscard]] bool commit(std::size_t n) { return ops_->commit(state_, n); }
+};
+
+template <byte_input C, byte_sink S> std::size_t copy_to(C &input, S &output) {
   std::size_t copied = 0;
-  while (!input.chunk().empty()) {
-    auto dst = output.writable_tail();
-    if (dst.empty())
-      break;
+  for (;;) {
     auto part = input.chunk();
+    if (part.empty())
+      break;
+    auto dst = mbytes::prepare(output, 1);
     auto n = std::min({part.size(), dst.size(),
                        std::numeric_limits<std::size_t>::max() - copied});
     if (!n)
@@ -288,7 +398,7 @@ template <byte_cursor C, byte_sink S> std::size_t copy_to(C &input, S &output) {
     std::memcpy(dst.data(), part.data(), n);
     if (!output.commit(n))
       break;
-    (void)input.advance(n);
+    detail::consume_chunk(input, n);
     copied += n;
   }
   return copied;

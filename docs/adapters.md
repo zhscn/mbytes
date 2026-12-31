@@ -9,9 +9,12 @@ cursor alone cannot extend the lifetime of the payload.
 | --- | --- |
 | One contiguous byte or character range | Call `make_cursor(data)` on an lvalue or borrowed range. |
 | A forward range of spans or string views | Pass the range to `from_chunks`. |
+| A single-pass sequence such as `absl::Cord::Chunks()` | Keep the range alive and [stream its chunks](#consume-a-single-pass-range). |
 | An iterable sequence of descriptors | Project each descriptor to `byte_span` with `from_chunks(parts, project)`. |
 | A native view with a current fragment and a way to consume bytes | Wrap the view as a [cursor](#wrap-a-native-view). |
 | Space to write followed by a publish operation | Implement a [sink](#resume-after-a-short-write). |
+| A native owner or pin covering one contiguous region | [Project its readable or writable extent](#retain-an-external-owner). |
+| A caller-supplied arena or slab | [Supply the payload storage](#supply-the-payload-storage). |
 | A receive slot with a release callback | [Adopt the slot](#retain-a-receive-slot) and freeze the initialized prefix. |
 
 The C++ examples below are separate translation units that import `mbytes`.
@@ -86,6 +89,49 @@ It projects `folly::ByteRange` values from an `IOBuf` chain and uses
 sequence. The local iterator pair can go out of scope. The underlying
 descriptors and payload must still be valid.
 
+## Consume a single-pass range
+
+Bind the range to a local variable before calling `from_chunks`. A
+single-pass adapter retains the iterator, so the range must outlive the
+adapter. Keep the current fragment valid until consumed. A projection can
+run more than once for a descriptor and must keep returning the same
+region. A span into a temporary returned by value will dangle if the
+temporary owns the bytes.
+
+```cpp
+#include <cstddef>
+#include <ranges>
+#include <sstream>
+#include <string>
+#include <utility>
+
+import mbytes;
+
+int main() {
+    std::istringstream words("abcd next");
+    auto parts = std::views::istream<std::string>(words);
+    auto input = mbytes::from_chunks(parts);
+    auto out = mbytes::bytes_mut::allocate(3);
+    if (mbytes::copy_to(input, out) != 3) return 1;
+    auto rest = mbytes::for_each_chunk_while(std::move(input), [](auto part) {
+        return part.size() == 1 && part.front() == std::byte{'d'};
+    });
+    return rest.chunk().size() == 4 && rest.chunk().front() == std::byte{'n'}
+        ? 0 : 1;
+}
+```
+
+Here the callback accepts the suffix `d` and rejects `next`. Advancing the
+iterator reuses the string, so finish processing each accepted span inside
+the callback. If you implement `byte_input` directly, `consume(n)` must
+succeed for every count up to the current chunk length. Reject larger
+counts with `false` and preserve the position. Use `advance` for a cursor
+that can also skip across fragments atomically.
+
+[rocksdb_cord.cc](../examples/interop/rocksdb_cord.cc) streams an Abseil
+Cord this way. The borrowed input supports copying to a sink. Use stable
+forward storage for exact reads, bounded subviews and `reader_ref`.
+
 ## Wrap a native view
 
 When the transport already provides an independently copyable position,
@@ -132,6 +178,10 @@ struct window {
 
 static_assert(mbytes::byte_sink<window>);
 
+std::size_t transfer(mbytes::reader_ref from, mbytes::writer_ref to) {
+    return mbytes::copy_to(from, to);
+}
+
 int main() {
     using namespace std::literals;
     std::array parts{"ab"sv, "cde"sv};
@@ -139,18 +189,82 @@ int main() {
     std::array<std::byte, 5> storage{};
     window first{std::span{storage}.first(3)};
     window second{std::span{storage}.subspan(3)};
-    if (mbytes::copy_to(input, first) != 3) return 1;
+    if (transfer(mbytes::reader_ref{input}, mbytes::writer_ref{first}) != 3)
+        return 1;
     if (input.chunk().size() != 2) return 1;
     return mbytes::copy_to(input, second) == 2 && input.chunk().empty()
         && storage.back() == std::byte{'e'} ? 0 : 1;
 }
 ```
 
+When the next field must fit in one span, call `mbytes::prepare(sink, n)`
+and check for an empty result before writing. The fixed window above uses
+the fallback check. A growing sink can provide
+`mutable_byte_span prepare(std::size_t minimum)`. The
+[Folly queue adapter](../examples/interop/folly_asio.cc) maps this operation
+to `preallocate` and commits the completed receive with `postallocate`.
+Keep the queue and adapter alive and avoid mutating the queue while the
+receive is pending.
+
 For scatter/gather output, `fill_iov` from `mbytes.posix` builds descriptors
 over existing data. Advance by the positive byte count returned by `writev`.
 A short write can end partway through a descriptor. Refill the array from
 the updated cursor. [The POSIX test](../tests/posix.cc) exercises both
 a descriptor limit and a partial advance.
+
+## Retain an external owner
+
+Move a native handle and select the byte region from its final location.
+The projection receives the stored object by reference. Return a byte
+span over storage that the handle keeps stable. The immutable form
+requires initialized bytes that nobody will modify. For an exclusive
+writable lease, `bytes_mut::from_owner` treats the projected length as
+capacity and publishes zero bytes initially.
+
+```cpp
+#include <array>
+#include <cstddef>
+#include <memory>
+#include <span>
+#include <utility>
+
+import mbytes;
+
+struct page {
+    std::array<std::byte, 256> storage{};
+};
+
+int main() {
+    auto lease = std::make_unique<page>();
+    auto slot = mbytes::bytes_mut::from_owner(std::move(lease), [](auto& owner) {
+        return std::span{owner->storage}.subspan(16);
+    });
+    slot.writable_tail().front() = std::byte{7};
+    if (!slot.commit(1)) return 1;
+    auto payload = std::move(slot).freeze();
+    return payload.size() == 1 && payload.view().front() == std::byte{7}
+        ? 0 : 1;
+}
+```
+
+The first 16 bytes of the page stay private. The owner still releases the
+entire page. The [3FS example](../examples/interop/hf3fs.cc) keeps an
+arena-backed `DownwardBytes` object alive and exposes its readable suffix.
+The [RocksDB example](../examples/interop/rocksdb_cord.cc) retains a
+`PinnableSlice` until the final slice disappears. An empty projection
+releases the stored owner immediately.
+
+## Supply the payload storage
+
+For a new allocation, pass a live `std::pmr::memory_resource&` to
+`bytes_mut::allocate`, `bytes::copy` or `chain.coalesce`. The
+[receive example](../examples/receive.cc) allocates a slab with 64-byte
+alignment and gives it to `buffer_pool`. A slab acquired from a transport
+can enter the same pool via `bytes_mut::from_owner` or `bytes_mut::adopt`.
+Supply a positive slot size that divides the full, uncommitted capacity
+exactly. Keep a borrowed resource and its backing memory alive through
+the final slot release, even if the pool object goes out of scope earlier.
+Use a synchronized resource when the releasing threads can race.
 
 ## Retain a receive slot
 

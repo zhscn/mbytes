@@ -25,7 +25,8 @@ operations and their types. An adapter must also preserve the semantics.
 
 | Capability | What the caller can assume | Where it matters |
 | --- | --- | --- |
-| `byte_cursor` | The current chunk stays valid while the source is stable. Advancing past the end fails and preserves the position. | `copy_to` can consume a single position as the sink accepts data. |
+| `byte_input` | The current prefix stays valid until consumed. Empty input signals the end. | A sink can accept a prefix and resume a short copy. |
+| `byte_cursor` | Advancing across chunks succeeds in full or preserves the position. | A parser can skip a field spanning several fragments. |
 | `forward_byte_cursor` | Copies traverse the same bytes independently. | `compare`, `take_prefix` and `fill_iov` can work on a copy. |
 | `sized_byte_cursor` | `remaining()` is the exact unread byte count. | `read_exact` can check capacity before writing any bytes. |
 | `byte_sink` | Only a successful `commit(n)` publishes the first `n` writable bytes. | A short copy can resume at the first uncommitted input byte. |
@@ -35,6 +36,21 @@ Size and independent traversal are separate capabilities. For example,
 total byte count would require visiting the whole sequence. The adapter
 leaves the size unknown. A `bytes_view` over the same cursor knows its exact
 length because its creator already checked that the prefix fits.
+
+## Match the source's traversal guarantee
+
+An input iterator can refill the same string on every increment. Advancing
+it while the caller still holds a span would overwrite the current bytes.
+For a single-pass range, `from_chunks` therefore keeps the iterator at the
+current descriptor and records an offset. It advances only after consuming
+that chunk and then skips empty fragments. A short write never discards
+the unread suffix. Moving the input transfers the position.
+
+For a forward range, the adapter can save a position, read ahead and
+discard the probe. This requires stable payloads as well as independent
+iterators. Only this stronger contract supports rollback for arbitrary
+cross-fragment reads. A streaming protocol that needs rollback can copy a
+bounded prefix into stable storage at the transport boundary.
 
 ## Keep a parser inside one frame
 
@@ -70,7 +86,9 @@ whole-frame rollback, [parse on a copy](adapters.md#parse-a-frame-across-descrip
   when it counts elements.
 - `for_each_chunk_while(input, accept)` drives the loop and returns the
   cursor at the first rejected span. This lets a caller fill a fixed-size
-  descriptor array and continue with the next batch.
+  descriptor array and continue with the next batch over stable storage.
+  For a single-pass input, consume accepted spans inside the callback
+  before the iterator advances.
 - `reader_ref` gives a non-template parser one borrowed read position.
   It stores a cursor pointer and a pointer to operations for that cursor
   type. The constructor takes a live forward cursor so the concrete type
@@ -81,6 +99,21 @@ Use a typed cursor where the concrete type is available. Pass a
 `reader_ref` when one parser implementation must serve many cursor types.
 Each erased operation uses an indirect call. An exact read dispatches once
 and runs its fragment loop on the concrete cursor.
+
+## Reserve and publish separately
+
+An encoder may need one contiguous field in a growable output queue.
+`prepare(out, minimum)` calls a sink's optional reservation method or
+checks the current writable tail. An insufficient window yields an empty
+span. A successful reservation can relocate storage, so use only the latest
+window and finish writing before another reservation. Publish with
+`commit(n)`. For a byte stream, `copy_to` asks for one byte and uses the
+whole available window to make progress even with small fixed buffers.
+
+`writer_ref` borrows a sink through two pointers, like `reader_ref` for a
+cursor. It forwards reservations as well as tail queries and commits.
+Neither handle owns the backing storage. An asynchronous receive must
+retain the sink and keep the reservation stable until completion.
 
 ## Keep ownership at the I/O boundary
 
@@ -94,14 +127,39 @@ sooner.
 A `buffer_chain` retains one owning handle per segment. Use it to queue data
 after a receive callback returns. For immediate parsing, a cursor over the
 transport's original descriptors avoids constructing a chain. If an API
-requires contiguous storage, `coalesce()` shares the single segment or
-copies multiple segments into one allocation.
+requires contiguous storage, `coalesce()` tries to join consecutive slices.
+Two independently acquired slots can occupy adjacent addresses but return
+to the pool independently. Keeping only the first slot alive would let the
+pool overwrite the second. `try_extend` checks both shared ownership identity
+and address order. Each owner starts with one contiguous extent, and each
+slot has its own control block. If any join fails, coalescing allocates one
+destination for the full message. It preserves the chain's segmentation.
 
 The transport decides when hardware or an asynchronous operation has
 finished using memory. A cursor, a `bytes_view` and a POSIX `iovec` all
 borrow that memory. Keep the owner and any registration alive until the
 transport permits reuse. The [adapter guide](adapters.md) covers external
 owners, partial writes and completion callbacks.
+
+## Let the allocator keep its own release protocol
+
+Choose the boundary where storage enters the program.
+
+- An existing owner can carry a cache pin, an arena allocation or a receive
+  lease. `from_owner` moves it into shared storage before evaluating the
+  projection once. This also works for inline payloads whose address changes
+  on move. The last slice destroys the owner. For a raw span and a release
+  operation, `adopt` stores the operation with the allocation.
+- When mbytes allocates a payload, a caller can supply a
+  `std::pmr::memory_resource`. The deleter retains the original base, size
+  and alignment across splits and slices. Control blocks and chain
+  descriptors use their usual allocators. The resource is borrowed and
+  must support deallocation on the final releasing thread.
+- A pool consumes one uncommitted `bytes_mut` slab. Each acquired slot pins
+  the shared pool state, which keeps the slab alive. The last slice of a
+  slot returns that slot. The last pool handle or outstanding slot releases
+  the slab. To preserve a particular alignment for every slot, align the
+  base and choose a slot size that is a multiple of the alignment.
 
 The primary module re-exports the protocol partition. `import mbytes;`
 provides the algorithms and owning buffers together. `import mbytes.posix;`

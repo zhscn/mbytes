@@ -11,7 +11,7 @@ and re-exports the core.
 - [Adapt a third-party buffer](docs/adapters.md) covers projections, cursor
   wrappers, short writes and externally managed memory.
 - [Build the interop examples](examples/interop/README.md) with Folly and
-  standalone Asio or with ScyllaDB and Seastar.
+  Asio, ScyllaDB and Seastar, RocksDB and Abseil, or 3FS and jemalloc.
 
 Here a two-byte length crosses a fragment boundary. The last fragment also
 contains the start of the next frame.
@@ -44,11 +44,11 @@ Use `make_cursor(data)` for a contiguous byte or character range, `bytes`,
 readable. A raw character array includes its terminator. Use a string view
 when the terminator lies outside the message.
 
-Use `from_chunks(parts)` for a forward range of contiguous ranges. It skips
-empty fragments and discovers the next fragment as the cursor advances.
-For other descriptors, pass a copyable projection callable on a const object
-that returns `mbytes::byte_span`. A capturing lambda can be passed by
-`std::ref` if it outlives the cursor.
+Use `from_chunks(parts)` for a range of contiguous fragments. It skips empty
+fragments. To adapt other descriptors, supply a projection callable on a
+const object that returns `mbytes::byte_span`. Forward ranges require a
+copyable projection. Pass a capturing lambda by `std::ref` if it outlives
+the cursor.
 
 ```cpp
 auto input = mbytes::from_chunks(packets, [](const auto& packet) {
@@ -56,27 +56,33 @@ auto input = mbytes::from_chunks(packets, [](const auto& packet) {
 });
 ```
 
-Cursors and views borrow their input. Keep the descriptors, payloads and any
-referenced projection alive and stable through the last read. Projected spans
-must stay valid after the iterator moves. The factories accept lvalues and
-temporary borrowed ranges such as spans.
+The factories borrow lvalues and accept temporary borrowed ranges such as
+spans. Keep the source and any referenced projection alive through the
+last read. The range determines which operations are safe.
+
+- A forward range gives a copyable cursor. Its payloads must stay stable
+  across iterator increments and independent reads.
+- A single-pass range gives a move-only input. Its current payload may
+  expire as soon as its last byte is consumed. Use `copy_to` or pass
+  `std::move(input)` to `for_each_chunk_while` and continue from the
+  returned position. See the [streaming example](docs/adapters.md#consume-a-single-pass-range).
 
 A custom adapter can implement the following operations directly. The cursor
 holds the position, so parsers can advance independently of the buffer owner.
 
 | Concept | Contract |
 | --- | --- |
+| `byte_input` | Expose the current prefix through `chunk() const`. Implement `consume(n)` within that prefix or provide the stronger `byte_cursor` operations. |
 | `byte_cursor` | `chunk() const` returns a `byte_span` over the current contiguous prefix. An empty span means end of input. `advance(n)` consumes exactly `n` bytes across fragments, or returns false and leaves the position unchanged. |
 | `forward_byte_cursor` | The cursor is copyable. Advancing a copy leaves other positions intact. |
 | `sized_byte_cursor` | `remaining() const` returns the exact number of unread bytes as `std::size_t`. |
 | `byte_sink` | `writable_tail()` returns a `mutable_byte_span`. `commit(n)` publishes the initialized prefix and returns true, or leaves the published length unchanged and returns false. |
 
 [The Folly and Asio example](examples/interop/folly_asio.cc) projects an
-`IOBuf` chain into a cursor, retains the owner until the asynchronous send
-completes and receives into `bytes_mut`. [The ScyllaDB example](examples/interop/scylla.cc)
-wraps a `FragmentedView` as a sized cursor. Both programs have an
-[independent CMake build](examples/interop/README.md). The default builds
-skip them.
+`IOBuf` chain into a cursor and receives into an `IOBufQueue`.
+[The ScyllaDB example](examples/interop/scylla.cc) wraps a `FragmentedView`
+as a sized cursor. All third-party examples use an
+[independent CMake build](examples/interop/README.md).
 
 ## Parse a frame
 
@@ -93,14 +99,27 @@ The view is itself a sized forward cursor. `body->chunks()` and `chunks(input)`
 give C++20 ranges of nonempty spans. `remaining()` counts bytes, while the
 range distance counts fragments. `for_each_chunk_while(input, accept)` stops
 at the first rejected span and returns a cursor at that position.
-`compare(a, b)` compares the byte sequences lexicographically. Both operations
-work on copies.
+`compare(a, b)` compares two forward cursors lexicographically. Both operations
+work on copies when passed forward cursor lvalues.
 
 Use `reader_ref` at a non-template parser boundary. Construct it from a live
 forward cursor lvalue. This move-only handle stores a pointer to the cursor
 and a pointer to its operations. Reads advance the original position.
-`copy_to(input, sink)` works with both typed and erased cursors. It returns
-the number of committed bytes and leaves the rest of the input unread.
+
+## Write a field or copy a stream
+
+Pass `writer_ref{sink}` to a non-template encoder. It borrows a mutable
+sink lvalue and forwards writes to that sink. `prepare(sink, minimum)`
+requests contiguous space. A sink can implement `prepare(minimum)` to grow
+its storage. Otherwise the helper checks its current writable tail. An
+empty result for a positive request means the field did not fit. Call
+`commit(n)` after initializing the first `n` bytes.
+
+`copy_to(input, sink)` requests at least one writable byte at a time and
+copies as much as each pair of spans allows. It returns the committed byte
+count and leaves any uncommitted suffix available for the next call.
+It accepts a single-pass input, a typed cursor or a `reader_ref` and
+works with both concrete sinks and `writer_ref`.
 For both `read_exact` and `copy_to`, keep the destination disjoint from the
 source.
 
@@ -119,6 +138,12 @@ of one-byte elements to `bytes::from_owner(std::move(container))` to keep the
 container itself alive. The container must own a stable range and callers must
 stop writing through any other aliases. A moved vector retains its payload.
 Moving an inline container can copy its elements.
+
+For a lease, pass `std::move(lease)` and a projection to `bytes::from_owner`
+or `bytes_mut::from_owner`. The projection selects a contiguous region after
+the owner reaches its final address. The mutable form starts with zero
+committed bytes and requires exclusive access. See the [3FS
+example](examples/interop/hf3fs.cc) for a payload stored at an offset.
 
 For externally managed memory, pass a span and a no-argument `noexcept`
 release callback to `bytes::adopt` or `bytes_mut::adopt`. The callback must
@@ -144,7 +169,18 @@ the receiver can reuse its slot.
 4. Finish all writes before freezing a range. Discard writable spans before
    splitting, moving or freezing. C++ cannot revoke outstanding raw pointers.
 
-A `buffer_pool(slots, slot_size)` requires two positive dimensions.
+A `buffer_pool(slots, slot_size)` requires two positive dimensions. To use
+external storage, pass `buffer_pool(std::move(slab), slot_size)` with a
+`bytes_mut` that has zero committed bytes and capacity equal to a positive
+multiple of the slot size. The pool keeps the slab until its final slot and
+pool handle have both been released.
+
+`bytes_mut::allocate(capacity, resource, alignment)`, `bytes::copy(span, resource)`
+and `chain.coalesce(resource)` accept a `std::pmr::memory_resource&` for the
+payload. Alignment defaults to `alignof(std::max_align_t)` and must be a
+power of two. Keep the resource alive until the last release. The
+[receive example](examples/receive.cc) supplies an aligned slab this way.
+
 `try_acquire()` returns an empty optional on exhaustion. Each acquisition
 allocates a shared control block and keeps the pool state alive. The final
 reference to any part of a slot returns that slot to the pool. Other slots
@@ -159,9 +195,12 @@ sends holding references to the same payload.
 ## Send a chain
 
 Chain operations move or share descriptors. `split_to(n)` can split a segment
-at the boundary. `coalesce()` shares a single segment and copies a multi-segment
-message into one allocation. Prepending or removing leading segments can move
-the remaining descriptors.
+at the boundary. `left.try_extend(right)` extends a nonempty slice with a
+nonempty, immediately adjacent suffix sharing its owner. The suffix stays
+valid. A failed join leaves both slices unchanged. `coalesce()` shares
+storage when every segment joins in order. Otherwise it copies the whole
+message into one allocation. The chain keeps its original boundaries.
+Prepending or removing leading segments can move the remaining descriptors.
 
 Validate lengths before slicing or splitting an owning buffer.
 Out-of-range arguments throw `std::out_of_range` in exception-enabled builds

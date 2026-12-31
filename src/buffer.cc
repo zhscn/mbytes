@@ -1,8 +1,10 @@
 module;
+#include <bit>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <memory_resource>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -27,11 +29,23 @@ bytes &bytes::operator=(bytes &&other) noexcept {
 }
 
 bytes bytes::copy(std::span<const std::byte> input) {
-  if (input.empty())
-    return {};
-  auto data = std::make_shared_for_overwrite<std::byte[]>(input.size());
-  std::memcpy(data.get(), input.data(), input.size());
-  return {std::move(data), input.size()};
+  auto out = bytes_mut::allocate(input.size());
+  (void)out.append(input);
+  return std::move(out).freeze();
+}
+
+bytes bytes::copy(byte_span input, std::pmr::memory_resource &resource) {
+  auto out = bytes_mut::allocate(input.size(), resource);
+  (void)out.append(input);
+  return std::move(out).freeze();
+}
+
+bool bytes::try_extend(const bytes &suffix) noexcept {
+  if (empty() || suffix.empty() || data_.owner_before(suffix.data_) ||
+      suffix.data_.owner_before(data_) || data() + size_ != suffix.data())
+    return false;
+  size_ += suffix.size_;
+  return true;
 }
 
 bytes bytes::slice(std::size_t offset, std::size_t length) const {
@@ -75,6 +89,20 @@ bytes_mut bytes_mut::allocate(std::size_t capacity) {
   if (!capacity)
     return {};
   return {std::make_shared_for_overwrite<std::byte[]>(capacity), 0, capacity};
+}
+
+bytes_mut bytes_mut::allocate(std::size_t capacity,
+                              std::pmr::memory_resource &resource,
+                              std::size_t alignment) {
+  if (!std::has_single_bit(alignment))
+    detail::range_error();
+  if (!capacity)
+    return {};
+  auto *base = static_cast<std::byte *>(resource.allocate(capacity, alignment));
+  return adopt({base, capacity},
+               [&resource, base, capacity, alignment]() noexcept {
+                 resource.deallocate(base, capacity, alignment);
+               });
 }
 
 bool bytes_mut::commit(std::size_t n) noexcept {

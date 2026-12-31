@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <limits>
 #include <memory>
+#include <memory_resource>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -44,6 +45,15 @@ concept owner = requires(T value) { bytes::from_owner(std::move(value)); };
 static_assert(!owner<std::span<const byte>>);
 static_assert(!owner<std::string_view>);
 
+template <class T, class F>
+concept can_retain = requires(T value, F project) {
+  bytes::from_owner(std::move(value), project);
+};
+using page = std::array<byte, 8>;
+static_assert(!can_retain<byte *, byte_span (*)(byte *)>);
+static_assert(!can_retain<byte_span, byte_span (*)(byte_span)>);
+static_assert(!can_retain<page, std::vector<byte> (*)(page &)>);
+
 std::span<const byte> raw(std::string_view s) {
   return std::as_bytes(std::span{s});
 }
@@ -81,6 +91,80 @@ void sharing() {
   CHECK(releases == 1 && empty.empty());
   auto zero = bytes::adopt({}, [&]() noexcept { ++releases; });
   CHECK(zero.empty() && releases == 2);
+}
+
+void projections() {
+  auto fixed = bytes::from_owner(std::array{'a', 'b'});
+  CHECK(std::ranges::equal(fixed.view(), raw("ab")));
+  struct lease {
+    std::unique_ptr<int> handle;
+    std::array<byte, 8> payload{};
+  };
+  auto owned = bytes::from_owner(lease{std::make_unique<int>(3)}, [](lease &x) {
+    x.payload[2] = byte(*x.handle);
+    return std::span{x.payload}.subspan<2, 3>();
+  });
+  CHECK(owned.size() == 3 && owned.view().front() == byte{3});
+  auto slot =
+      bytes_mut::from_owner(lease{std::make_unique<int>(1)}, [](lease &x) {
+        return mutable_byte_span{x.payload}.subspan(*x.handle, 4);
+      });
+  CHECK(slot.empty() && slot.capacity() == 4);
+  auto *base = slot.writable_tail().data();
+  CHECK(slot.append(raw("abcd")));
+  auto head = std::move(slot.split_to(2)).freeze();
+  auto tail = std::move(slot).freeze();
+  CHECK(head.try_extend(tail) && head.data() == base);
+  CHECK(std::ranges::equal(head.view(), raw("abcd")));
+  CHECK(std::ranges::equal(tail.view(), raw("cd")));
+  std::weak_ptr<int> weak;
+  auto token = std::make_shared<int>(1);
+  weak = token;
+  auto empty =
+      bytes::from_owner(std::move(token), [](auto &) { return byte_span{}; });
+  CHECK(empty.empty() && weak.expired());
+}
+
+void leased_slab() {
+  std::weak_ptr<page> lifetime;
+  bytes payload;
+  {
+    auto owner = std::make_shared<page>();
+    lifetime = owner;
+    auto slab = bytes_mut::from_owner(std::move(owner), [](auto &p) {
+      return std::span{*p}.template last<4>();
+    });
+    auto *base = slab.writable_tail().data();
+    buffer_pool pool(std::move(slab), 4);
+    auto slot = pool.try_acquire();
+    CHECK(slot && slot->writable_tail().data() == base);
+    CHECK(slot->append(raw("abcd")));
+    payload = std::move(*slot).freeze().slice(1, 2);
+    CHECK(!pool.try_acquire());
+  }
+  CHECK(!lifetime.expired() && std::ranges::equal(payload.view(), raw("bc")));
+  payload = {};
+  CHECK(lifetime.expired());
+}
+
+void adjacent() {
+  auto all = bytes::copy(raw("abcde"));
+  auto part = all.slice(1, 2);
+  CHECK(!part.try_extend({}) && !part.try_extend(part));
+  CHECK(!part.try_extend(all.slice(4, 1)) && !part.try_extend(all.slice(0, 1)));
+  CHECK(part.size() == 2 && part.try_extend(all.slice(3, 2)));
+  all = {};
+  CHECK(std::ranges::equal(part.view(), raw("bcde")));
+
+  std::array<byte, 8> storage{};
+  auto left = bytes::adopt(std::span{storage}.first(4), []() noexcept {});
+  auto right = bytes::adopt(std::span{storage}.last(4), []() noexcept {});
+  CHECK(!left.try_extend(right) && left.size() == 4);
+  buffer_chain chain;
+  chain.append(left);
+  chain.append(right);
+  auto joined = chain.coalesce();
+  CHECK(joined.size() == 8 && joined.data() != storage.data());
 }
 
 void split_writes() {
@@ -134,7 +218,7 @@ void chains() {
         CHECK(parts.segments().front().data() == input.data() + split);
       auto prefix = a.coalesce();
       CHECK(std::ranges::equal(prefix.view(), input.view().first(split)));
-      if (a.segment_count() == 1)
+      if (split)
         CHECK(prefix.data() == input.data());
       buffer_chain moved;
       moved = std::move(parts);
@@ -145,6 +229,67 @@ void chains() {
       CHECK(std::ranges::equal(suffix.view(), input.view().subspan(split)));
     }
   }
+}
+
+struct tracking_resource : std::pmr::memory_resource {
+  void *live = nullptr;
+  std::size_t capacity = 0, alignment = 0;
+  unsigned allocations = 0;
+  void *do_allocate(std::size_t n, std::size_t a) override {
+    CHECK(!live);
+    ++allocations;
+    capacity = n;
+    alignment = a;
+    return live = std::pmr::new_delete_resource()->allocate(n, a);
+  }
+  void do_deallocate(void *p, std::size_t n, std::size_t a) override {
+    CHECK(live == p && capacity == n && alignment == a);
+    std::pmr::new_delete_resource()->deallocate(p, n, a);
+    live = nullptr;
+  }
+  bool do_is_equal(const std::pmr::memory_resource &r) const noexcept override {
+    return this == &r;
+  }
+};
+
+void resources() {
+  tracking_resource resource;
+  CHECK(bytes::copy({}, resource).empty() && !resource.allocations);
+  auto all = bytes::copy(raw("xyz"), resource);
+  buffer_chain chain;
+  chain.append(all.slice(0, 1));
+  chain.append(all.slice(1, 2));
+  auto same = chain.coalesce(resource);
+  CHECK(same.data() == all.data() && resource.allocations == 1);
+  all = {};
+  chain = {};
+  CHECK(resource.live == same.data());
+  same = {};
+  CHECK(!resource.live);
+  chain.append(bytes::copy(raw("xy")));
+  chain.append(bytes::copy(raw("z")));
+  auto joined = chain.coalesce(resource);
+  CHECK(joined.data() == resource.live && resource.allocations == 2);
+  CHECK(std::ranges::equal(joined.view(), raw("xyz")));
+  joined = {};
+  CHECK(!resource.live);
+
+  bytes held;
+  {
+    buffer_pool pool(bytes_mut::allocate(128, resource, 64), 64);
+    CHECK(resource.capacity == 128 && resource.alignment == 64);
+    auto first = pool.try_acquire();
+    auto next = pool.try_acquire();
+    CHECK(first && next && !pool.try_acquire());
+    CHECK(first->writable_tail().data() != next->writable_tail().data());
+    CHECK(first->append(raw("keep")));
+    held = std::move(*first).freeze().slice(1, 3);
+    next.reset();
+    CHECK(pool.available() == 1);
+  }
+  CHECK(resource.live && std::ranges::equal(held.view(), raw("eep")));
+  held = {};
+  CHECK(!resource.live && resource.allocations == 3);
 }
 
 void parsing() {
@@ -249,11 +394,26 @@ void bounds() {
   CHECK(chain.size() == 4 && b.size() == 4 && writable.capacity() == 8);
   invalid([&] { buffer_pool pool(huge, 2); });
   invalid([] { buffer_pool pool(0, 16); });
+  invalid([] { buffer_pool pool(bytes_mut{}, 1); });
+  invalid([] { buffer_pool pool(bytes_mut::allocate(7), 4); });
+  invalid([] { buffer_pool pool(bytes_mut::allocate(8), 0); });
+  invalid([] {
+    auto slab = bytes_mut::allocate(8);
+    CHECK(slab.append(raw("a")));
+    buffer_pool pool(std::move(slab), 4);
+  });
+  invalid([] {
+    (void)bytes_mut::allocate(4, *std::pmr::null_memory_resource(), 3);
+  });
 }
 #endif
 } // namespace
 int main() {
   sharing();
+  projections();
+  leased_slab();
+  adjacent();
+  resources();
   split_writes();
   chains();
   parsing();

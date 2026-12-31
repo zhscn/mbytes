@@ -10,6 +10,7 @@
 #include <limits>
 #include <ranges>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -45,6 +46,10 @@ static_assert(byte_cursor<reader_ref> && !forward_byte_cursor<reader_ref>);
 static_assert(!std::constructible_from<reader_ref, cursor &&>);
 static_assert(!std::constructible_from<cursor, std::vector<byte> &&>);
 static_assert(byte_sink<bytes_mut> && !byte_sink<bytes>);
+
+static_assert(byte_sink<writer_ref> && !std::copy_constructible<writer_ref>);
+static_assert(!std::constructible_from<writer_ref, bytes_mut &&> &&
+              !std::constructible_from<writer_ref, const bytes_mut &>);
 
 void splits() {
   auto data = as_byte_span("abcdefghij"sv);
@@ -165,10 +170,70 @@ void sinks() {
     }
   } sink;
   reader_ref reader(c);
-  CHECK(copy_to(reader, sink) == 2 && sink.used == 2);
+  writer_ref writer(sink);
+  CHECK(copy_to(reader, writer) == 2 && sink.used == 2);
   CHECK(sink.buf[0] == byte{'d'} && sink.buf[1] == byte{'e'});
   CHECK(compare(c, make_cursor("f"sv)) == 0);
   CHECK(reader.advance(1) && reader.chunk().empty());
+}
+void stream_input() {
+  // Each extraction overwrites the same string. A short write must leave
+  // both its suffix and the next extraction intact.
+  std::istringstream stream("_ abc _ def gh _");
+  auto parts = std::views::istream<std::string>(stream);
+  auto input = from_chunks(parts, [](const std::string &s) {
+    return s == "_" ? byte_span{} : as_byte_span(s);
+  });
+  using stream_type = decltype(input);
+  static_assert(byte_input<stream_type> && !byte_cursor<stream_type>);
+  static_assert(!std::copy_constructible<stream_type> &&
+                !std::constructible_from<reader_ref, stream_type &>);
+  static_assert(!can_project<decltype(parts)>);
+  CHECK(!input.consume(4) && input.consume(0));
+  CHECK(std::ranges::equal(input.chunk(), as_byte_span("abc"sv)));
+  auto first = bytes_mut::allocate(2);
+  writer_ref target(first);
+  CHECK(prepare(target, 3).empty() && target.writable_tail().size() == 2);
+  CHECK(copy_to(input, target) == 2 && copy_to(input, target) == 0);
+  CHECK(std::ranges::equal(first.view(), as_byte_span("ab"sv)));
+  CHECK(std::ranges::equal(input.chunk(), as_byte_span("c"sv)));
+  auto later = for_each_chunk_while(
+      std::move(input), [](byte_span part) { return part.size() == 1; });
+  CHECK(std::ranges::equal(later.chunk(), as_byte_span("def"sv)));
+  auto last = bytes_mut::allocate(16);
+  CHECK(copy_to(later, last) == 5 && later.chunk().empty());
+  CHECK(std::ranges::equal(last.view(), as_byte_span("defgh"sv)));
+  CHECK(later.consume(0) && !later.consume(1));
+}
+
+void reserve_field() {
+  struct growing_sink {
+    std::vector<byte> data;
+    std::size_t used = 0;
+    mutable_byte_span writable_tail() {
+      return mutable_byte_span(data).subspan(used);
+    }
+    mutable_byte_span prepare(std::size_t n) {
+      data.resize(used + n);
+      return writable_tail();
+    }
+    bool commit(std::size_t n) {
+      if (n > writable_tail().size())
+        return false;
+      used += n;
+      return true;
+    }
+  } out;
+  writer_ref writer(out);
+  CHECK(writer.writable_tail().empty());
+  auto field = prepare(writer, 2);
+  CHECK(field.size() == 2 && !out.used);
+  field[0] = byte{0};
+  field[1] = byte{2};
+  CHECK(!writer.commit(3) && writer.commit(2));
+  auto input = make_cursor("ok"sv);
+  CHECK(copy_to(input, writer) == 2 && out.used == 4);
+  CHECK(std::ranges::equal(out.data, as_byte_span("\0\2ok"sv)));
 }
 } // namespace
 
@@ -176,4 +241,6 @@ int main() {
   splits();
   projection();
   sinks();
+  stream_input();
+  reserve_field();
 }

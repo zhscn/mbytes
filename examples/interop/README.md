@@ -2,8 +2,8 @@
 
 Each program is a standalone C++20 consumer. Configure this directory from
 the [mbytes checkout](../../README.md) to build one example and its dependencies.
-The root CMake and Buck2 builds skip this directory. Both programs exit with
-status zero on success and print no output.
+The root CMake and Buck2 builds skip this directory. Each program exits
+with status zero on success.
 
 ## Prerequisites
 
@@ -30,7 +30,9 @@ names below keep the compilers' module artifacts separate.
 [folly_asio.cc](folly_asio.cc) reads a length split across two buffers and
 sends just the five bytes `abcde` over a local socket pair. It checks the
 Asio descriptors before sending and the received bytes after completion.
-The next frame's bytes remain outside the send.
+The next frame's bytes remain outside the send. A queue adapter calls
+`IOBufQueue::preallocate` to reserve one field and `postallocate` to publish
+the count returned by Asio.
 
 Provide a [Folly checkout](https://github.com/facebook/folly/tree/b9995eebe4c8c863a892e3b74bc6f5252466fbe6)
 with the `Folly::folly_io_iobuf` target and
@@ -91,5 +93,51 @@ the headers. The example exercises the view in an ordinary process. A
 program that runs Seastar tasks must link Seastar and use its runtime and
 compiler settings.
 
+## RocksDB pins and Abseil Cord
+
+[rocksdb_cord.cc](rocksdb_cord.cc) uses a `PinnableSlice` with a cache
+release callback. A slice keeps the block pinned while the example copies
+the payload into successive `CordBuffer` objects through `writer_ref`.
+It streams `Cord::Chunks()` back into a flat buffer, compares the bytes and
+checks that the last slice releases the pin exactly once.
+
+Install pkg-config and development packages providing `rocksdb` and
+`absl_cord`. The example uses the `CordBuffer` append API and C++20
+range-compatible chunk iterators, available in Abseil 20260526. The pin
+uses the public RocksDB 11.1 `PinnableSlice` API.
+
+```sh
+pkg-config --modversion rocksdb absl_cord
+build="build/interop/rocksdb_cord-${cc##*/}"
+cmake -S examples/interop -B "$build" -G Ninja \
+    -DMBYTES_EXAMPLE=rocksdb_cord -DCMAKE_CXX_COMPILER="$cxx"
+cmake --build "$build" --target rocksdb_cord -j 4
+ctest --test-dir "$build" --output-on-failure
+```
+
+## 3FS DownwardBytes and a jemalloc arena
+
+[hf3fs.cc](hf3fs.cc) builds a message backwards in a dedicated arena.
+The adapter moves the 3FS object into `bytes::from_owner` and projects
+its occupied suffix. Slicing off the header retains the original storage.
+The native destructor returns the allocation to jemalloc before the
+example destroys the arena.
+
+Use the [3FS source tree](https://github.com/deepseek-ai/3FS/tree/660f87dc04147f917dbcef58a751c99190271ff4)
+with `src/common/utils/DownwardBytes.h`, the Folly checkout and dependencies
+described above, and a pkg-config installation of jemalloc with its arena
+API. The example uses the 3FS buffer header and Folly logging support.
+It runs as a local process independent of a storage cluster.
+
+```sh
+build="build/interop/hf3fs-${cc##*/}"
+cmake -S examples/interop -B "$build" -G Ninja \
+    -DMBYTES_EXAMPLE=hf3fs \
+    -DCMAKE_C_COMPILER="$cc" -DCMAKE_CXX_COMPILER="$cxx" \
+    -DFOLLY_SOURCE_DIR="$deps/folly" -DHF3FS_SOURCE_DIR="$deps/3FS"
+cmake --build "$build" --target hf3fs -j 4
+ctest --test-dir "$build" --output-on-failure
+```
+
 See the [adapter guide](../../docs/adapters.md) for the lifetime and
-traversal rules behind both examples.
+traversal rules behind these examples.
