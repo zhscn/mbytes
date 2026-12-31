@@ -1,5 +1,6 @@
 load("//buck:tests.bzl", "module_test")
 
+module_test(name = "allocation", src = "allocation.cc")
 module_test(name = "check", src = "check.cc")
 module_test(name = "protocol", src = "protocol.cc")
 module_test(name = "posix", src = "posix.cc", dep = "//:posix")

@@ -141,6 +141,27 @@ borrow that memory. Keep the owner and any registration alive until the
 transport permits reuse. The [adapter guide](adapters.md) covers external
 owners, partial writes and completion callbacks.
 
+## Share the lifetime of a region
+
+A `bytes` handle stores a span and an intrusive pointer. `bytes_mut` also
+tracks the committed length. The [internal control block](../src/mbytes.cppm)
+contains one atomic strong count and a final release function. The function
+determines how to release the backing allocation or return a slot. External
+types keep their native destruction protocol.
+
+A copy or nonempty slice increments the count with relaxed ordering while
+a live reference already protects the object. The final decrement uses
+acquire-release ordering before running the release function. The caller
+still has to synchronize a handoff between threads. Write to disjoint
+mutable regions and finish writing before publishing immutable handles.
+Borrowed cursors and spans never change the count.
+
+For `bytes::from_static`, a constant-evaluated range supplies the address
+and length. Its handle has a null owner. Two distinct static objects can
+happen to touch in memory, so two null owners cannot establish a common
+extent for `try_extend`. A chain of static fragments can still be read in
+place or copied by `coalesce()`.
+
 ## Let the allocator keep its own release protocol
 
 Choose the boundary where storage enters the program.
@@ -149,17 +170,28 @@ Choose the boundary where storage enters the program.
   lease. `from_owner` moves it into shared storage before evaluating the
   projection once. This also works for inline payloads whose address changes
   on move. The last slice destroys the owner. For a raw span and a release
-  operation, `adopt` stores the operation with the allocation.
-- When mbytes allocates a payload, a caller can supply a
-  `std::pmr::memory_resource`. The deleter retains the original base, size
-  and alignment across splits and slices. Control blocks and chain
-  descriptors use their usual allocators. The resource is borrowed and
-  must support deallocation on the final releasing thread.
-- A pool consumes one uncommitted `bytes_mut` slab. Each acquired slot pins
-  the shared pool state, which keeps the slab alive. The last slice of a
-  slot returns that slot. The last pool handle or outstanding slot releases
-  the slab. To preserve a particular alignment for every slot, align the
-  base and choose a slot size that is a multiple of the alignment.
+  operation, `adopt` arms the callback before allocating its control block.
+  If allocation fails, the callback still runs once.
+- [Ordinary allocations](../src/buffer.cc) place the control block before
+  the payload in a single allocation. With a `std::pmr::memory_resource`,
+  the payload starts at the requested alignment and the block follows it.
+  This limits internal padding to the alignment of the block even for
+  page-aligned payloads. The resource receives the original base, total
+  size and alignment on the final release. Pool bookkeeping and chain
+  descriptors use their own storage.
+- A [pool](../src/pool.cc) consumes one uncommitted `bytes_mut` slab.
+  Each slot has a permanent control block and a free-list link. This
+  spends metadata for every slot up front and keeps acquisition and
+  return allocation-free. To preserve alignment, align the slab and
+  choose a slot size that is a multiple of the alignment.
+
+The pool mutex protects the free list and the available count. Taking a
+slot sets its count to one and gives it one strong reference to the pool.
+The last release moves that reference into a local handle, puts the slot
+back on the free list, unlocks the mutex and then drops the handle. Idle
+slots hold no reference to the pool. A thread can acquire the slot again
+as soon as the lock is released, so the returning thread finishes all
+access to the slot before unlocking.
 
 The primary module re-exports the protocol partition. `import mbytes;`
 provides the algorithms and owning buffers together. `import mbytes.posix;`

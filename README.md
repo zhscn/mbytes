@@ -151,10 +151,18 @@ be nothrow movable. It runs once on the thread that releases the last handle,
 immediately for an empty region, or during cleanup if control-block allocation
 fails. Capture everything needed to return the memory to its owner.
 
-Slices use the aliasing constructor of `std::shared_ptr`. A nonempty slice keeps
-the original allocation alive and requires no new control block. An empty slice
-retains nothing. To keep a short header for a long time, consider copying it so
-the receiver can reuse its slot.
+A nonempty slice retains the original storage through an intrusive strong
+reference. Each allocation or active pool slot has one control block.
+Copying and slicing share that block. Moving and freezing transfer the
+reference. An empty slice retains nothing. To keep a short header for a
+long time, consider copying it so the receiver can reuse its slot.
+
+Use `bytes::from_static` for immutable data with a constant address and
+length. It accepts static arrays and string views over literals. The
+compiler checks the range at compile time. A raw character array includes
+its terminator, so use `bytes::from_static(std::string_view{"GET"})` for
+just the three letters. Static handles allocate nothing and skip reference
+counting. Keep the underlying storage immutable.
 
 ## Receive and publish
 
@@ -176,15 +184,17 @@ multiple of the slot size. The pool keeps the slab until its final slot and
 pool handle have both been released.
 
 `bytes_mut::allocate(capacity, resource, alignment)`, `bytes::copy(span, resource)`
-and `chain.coalesce(resource)` accept a `std::pmr::memory_resource&` for the
-payload. Alignment defaults to `alignof(std::max_align_t)` and must be a
-power of two. Keep the resource alive until the last release. The
-[receive example](examples/receive.cc) supplies an aligned slab this way.
+and `chain.coalesce(resource)` use a supplied `std::pmr::memory_resource&`
+when allocating a buffer. A single request covers the payload, padding and
+control block. Budget extra space in fixed arenas. Alignment defaults to
+`alignof(std::max_align_t)` and must be a power of two. Keep the resource
+alive until the last release. See [supplying storage](docs/adapters.md#supply-the-payload-storage)
+for how to use a full existing region as payload.
 
-`try_acquire()` returns an empty optional on exhaustion. Each acquisition
-allocates a shared control block and keeps the pool state alive. The final
-reference to any part of a slot returns that slot to the pool. Other slots
-can be reused independently.
+`try_acquire()` returns an empty optional on exhaustion. The pool allocates
+the slot metadata once during construction. Acquisition and return reuse
+those records and take a mutex. The last reference to any part of a slot
+returns that slot to the pool. Other slots can be reused independently.
 
 For asynchronous I/O, the operation must retain the handles until the transport
 guarantees local reuse. Cancelling a waiter can leave the device active.
@@ -197,7 +207,8 @@ sends holding references to the same payload.
 Chain operations move or share descriptors. `split_to(n)` can split a segment
 at the boundary. `left.try_extend(right)` extends a nonempty slice with a
 nonempty, immediately adjacent suffix sharing its owner. The suffix stays
-valid. A failed join leaves both slices unchanged. `coalesce()` shares
+valid. Static spans lack a shared allocation identity, so `try_extend`
+declines them. A failed join leaves both slices unchanged. `coalesce()` shares
 storage when every segment joins in order. Otherwise it copies the whole
 message into one allocation. The chain keeps its original boundaries.
 Prepending or removing leading segments can move the remaining descriptors.

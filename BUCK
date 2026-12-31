@@ -7,7 +7,7 @@ cxx_module(
         "src/chain.cc",
         "src/pool.cc",
     ],
-    tests = ["//tests:check", "//tests:protocol"] if get_cell_name() == get_root_cell_name() else [],
+    tests = ["//tests:allocation", "//tests:check", "//tests:protocol"] if get_cell_name() == get_root_cell_name() else [],
     visibility = ["PUBLIC"],
 )
 

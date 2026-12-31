@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -56,6 +57,22 @@ static_assert(!can_retain<page, std::vector<byte> (*)(page &)>);
 
 std::span<const byte> raw(std::string_view s) {
   return std::as_bytes(std::span{s});
+}
+
+void static_data() {
+  using namespace std::literals;
+  static constexpr std::array data{byte{1}, byte{2}, byte{3}, byte{4}};
+  auto all = bytes::from_static(data);
+  CHECK(all.data() == data.data() && all.size() == 4);
+  auto prefix = all.split_to(2);
+  CHECK(prefix.data() == data.data() && all.data() == data.data() + 2);
+  CHECK(!prefix.try_extend(all));
+  auto copy = prefix;
+  prefix = {};
+  CHECK(copy.view().back() == byte{2});
+  auto word = bytes::from_static("literal"sv);
+  CHECK(std::ranges::equal(word.view(), raw("literal")));
+  CHECK(bytes::from_static(""sv).empty());
 }
 
 void sharing() {
@@ -277,7 +294,7 @@ void resources() {
   bytes held;
   {
     buffer_pool pool(bytes_mut::allocate(128, resource, 64), 64);
-    CHECK(resource.capacity == 128 && resource.alignment == 64);
+    CHECK(resource.capacity > 128 && resource.alignment == 64);
     auto first = pool.try_acquire();
     auto next = pool.try_acquire();
     CHECK(first && next && !pool.try_acquire());
@@ -290,6 +307,19 @@ void resources() {
   CHECK(resource.live && std::ranges::equal(held.view(), raw("eep")));
   held = {};
   CHECK(!resource.live && resource.allocations == 3);
+  for (std::size_t alignment : {1u, 8u, 64u, 4096u}) {
+    auto odd = bytes_mut::allocate(37, resource, alignment);
+    auto *p = odd.writable_tail().data();
+    CHECK(p == resource.live && odd.capacity() == 37);
+    CHECK(reinterpret_cast<std::uintptr_t>(p) % alignment == 0);
+    std::ranges::fill(odd.writable_tail(), byte{0xfa});
+    CHECK(odd.commit(37));
+    auto tail = odd.split_off(31);
+    odd = {};
+    CHECK(resource.live && tail.view().back() == byte{0xfa});
+    tail = {};
+    CHECK(!resource.live);
+  }
 }
 
 void parsing() {
@@ -312,6 +342,73 @@ void parsing() {
   CHECK(dest[0] == byte{5} && dest[2] == byte{7});
   CHECK(reader.read_le<std::uint8_t>() == 255);
   CHECK(cursor(owner).read_le<std::uint64_t>() == 0xff07060504030280ULL);
+}
+
+void pool_lifetimes() {
+  std::array<byte, 128> backing{};
+  std::atomic<int> returns{};
+  bytes pending;
+  {
+    auto slab = bytes_mut::adopt(backing, [&]() noexcept { ++returns; });
+    buffer_pool pool(std::move(slab), 64);
+    auto other = pool;
+    auto a = pool.try_acquire();
+    auto b = other.try_acquire();
+    CHECK(a && b && !pool.try_acquire());
+    CHECK(a->append(raw("a")) && b->append(raw("b")));
+    pending = std::move(*a).freeze();
+    CHECK(pool.available() == 0 && other.available() == 0);
+    b.reset();
+    CHECK(other.available() == 1);
+  }
+  CHECK(returns == 0);
+  std::thread last([part = std::move(pending)]() mutable {
+    CHECK(part.view().front() == byte{'a'});
+    part = {};
+  });
+  last.join();
+  CHECK(returns == 1);
+}
+
+void concurrent_pool() {
+  buffer_pool pool(4, 64);
+  std::atomic<int> occupied[4]{};
+  std::array<std::thread, 6> workers;
+  std::array<byte *, 4> addresses{};
+  {
+    std::array<std::optional<bytes_mut>, 4> slots;
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+      slots[i] = pool.try_acquire();
+      CHECK(slots[i]);
+      addresses[i] = slots[i]->writable_tail().data();
+    }
+  }
+  for (auto &worker : workers) {
+    worker = std::thread([&, local = pool] {
+      for (unsigned i = 0; i < 2000; ++i) {
+        auto slot = local.try_acquire();
+        if (!slot) {
+          std::this_thread::yield();
+          continue;
+        }
+        auto *p = slot->writable_tail().data();
+        auto at = std::ranges::find(addresses, p);
+        CHECK(at != addresses.end());
+        auto &used = occupied[at - addresses.begin()];
+        CHECK(++used == 1);
+        *p = byte(i);
+        CHECK(slot->commit(1));
+        auto value = std::move(*slot).freeze();
+        auto copy = value.slice(0, 1);
+        value = {};
+        CHECK(copy.view().front() == byte(i));
+        CHECK(--used == 0);
+      }
+    });
+  }
+  for (auto &worker : workers)
+    worker.join();
+  CHECK(pool.available() == 4);
 }
 
 void concurrent_receives() {
@@ -379,6 +476,17 @@ template <class F> void invalid(F f) {
   }
   CHECK(false);
 }
+void failed_projection() {
+  auto token = std::make_shared<page>();
+  std::weak_ptr<page> weak = token;
+  invalid([&] {
+    (void)bytes::from_owner(std::move(token), [](auto &) -> byte_span {
+      throw std::out_of_range("missing region");
+    });
+  });
+  CHECK(weak.expired());
+}
+
 void bounds() {
   const auto huge = std::numeric_limits<std::size_t>::max();
   auto b = bytes::copy(raw("abcd"));
@@ -392,6 +500,10 @@ void bounds() {
   chain.append(b);
   invalid([&] { (void)chain.split_to(5); });
   CHECK(chain.size() == 4 && b.size() == 4 && writable.capacity() == 8);
+  invalid([&] { (void)bytes_mut::allocate(huge); });
+  invalid([&] {
+    (void)bytes_mut::allocate(huge, *std::pmr::null_memory_resource());
+  });
   invalid([&] { buffer_pool pool(huge, 2); });
   invalid([] { buffer_pool pool(0, 16); });
   invalid([] { buffer_pool pool(bytes_mut{}, 1); });
@@ -409,6 +521,7 @@ void bounds() {
 #endif
 } // namespace
 int main() {
+  static_data();
   sharing();
   projections();
   leased_slab();
@@ -417,9 +530,12 @@ int main() {
   split_writes();
   chains();
   parsing();
+  pool_lifetimes();
+  concurrent_pool();
   concurrent_receives();
   in_flight();
 #ifdef __cpp_exceptions
   bounds();
+  failed_projection();
 #endif
 }

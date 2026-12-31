@@ -10,10 +10,10 @@ import mbytes;
 
 int main() {
   // Keep the backing store and its resource alive through both completions.
-  alignas(64) std::array<std::byte, 4096> storage;
+  alignas(64) std::array<std::byte, 8192> storage;
   std::pmr::monotonic_buffer_resource arena(storage.data(), storage.size(),
                                             std::pmr::null_memory_resource());
-  auto slab = mbytes::bytes_mut::allocate(storage.size(), arena, 64);
+  auto slab = mbytes::bytes_mut::allocate(4096, arena, 64);
   mbytes::buffer_pool pool(std::move(slab), 4096);
   auto slot = pool.try_acquire();
   if (!slot)

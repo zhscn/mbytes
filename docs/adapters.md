@@ -254,13 +254,24 @@ The [RocksDB example](../examples/interop/rocksdb_cord.cc) retains a
 `PinnableSlice` until the final slice disappears. An empty projection
 releases the stored owner immediately.
 
+For a foreign `std::shared_ptr`, project the full relevant extent once
+and use `slice` to share it. Each call to `from_owner` stores the supplied
+handle in one intrusive block. A foreign reference count stays under its
+own implementation's control. Repeatedly importing the same owner would
+allocate independent blocks and lose the common identity used for joining
+adjacent slices. If the call is synchronous, borrow the bytes directly.
+
 ## Supply the payload storage
 
 For a new allocation, pass a live `std::pmr::memory_resource&` to
 `bytes_mut::allocate`, `bytes::copy` or `chain.coalesce`. The
 [receive example](../examples/receive.cc) allocates a slab with 64-byte
-alignment and gives it to `buffer_pool`. A slab acquired from a transport
-can enter the same pool via `bytes_mut::from_owner` or `bytes_mut::adopt`.
+alignment and gives it to `buffer_pool`. The resource supplies both the
+payload and the control block in one allocation. A fixed arena needs room
+for both, including alignment padding. When a transport already provides
+an exact-size slab, `bytes_mut::from_owner` and `bytes_mut::adopt` keep the
+metadata outside that region so the entire slab remains writable.
+
 Supply a positive slot size that divides the full, uncommitted capacity
 exactly. Keep a borrowed resource and its backing memory alive through
 the final slot release, even if the pool object goes out of scope earlier.
