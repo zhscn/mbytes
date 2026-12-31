@@ -277,7 +277,7 @@ root project's `MODULE.bzl`.
 
 ```python
 deps = {
-    "wire": local("vendor/mbytes", package = "buckmod/mbytes"),
+    "wire": local("vendor/mbytes", package = "zhscn/mbytes"),
 }
 ```
 
