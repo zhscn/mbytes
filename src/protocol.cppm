@@ -1,52 +1,34 @@
-module;
-
-#include <algorithm>
-#include <array>
-#include <compare>
-#include <concepts>
-#include <cstddef>
-#include <cstring>
-#include <functional>
-#include <iterator>
-#include <limits>
-#include <memory>
-#include <optional>
-#include <ranges>
-#include <span>
-#include <type_traits>
-#include <utility>
-
 export module mbytes:protocol;
 
-export namespace mbytes {
-using byte_span = std::span<const std::byte>;
-using mutable_byte_span = std::span<std::byte>;
+import std;
+import :span;
 
+namespace mbytes {
 // An empty chunk marks the logical end. A failed advance leaves the position
 // intact.
-template <class C>
+export template <class C>
 concept byte_cursor = requires(C &c, const C &input, std::size_t n) {
   { input.chunk() } -> std::same_as<byte_span>;
   { c.advance(n) } -> std::same_as<bool>;
 };
 
 // Copies must advance independently over the same stable payload.
-template <class C>
+export template <class C>
 concept forward_byte_cursor = byte_cursor<C> && std::copyable<C>;
 
-template <class C>
+export template <class C>
 concept sized_byte_cursor = byte_cursor<C> && requires(const C &input) {
   { input.remaining() } -> std::same_as<std::size_t>;
 };
 
-template <class S>
+export template <class S>
 concept byte_sink = requires(S &out, std::size_t n) {
   { out.writable_tail() } -> std::same_as<mutable_byte_span>;
   { out.commit(n) } -> std::same_as<bool>;
 };
 
 // A stream can consume its current chunk but may have no way to rewind.
-template <class C>
+export template <class C>
 concept byte_input =
     byte_cursor<C> || requires(C &c, const C &input, std::size_t n) {
       { input.chunk() } -> std::same_as<byte_span>;
@@ -54,7 +36,7 @@ concept byte_input =
     };
 
 // Reserve contiguous space for one field. A short window stays uncommitted.
-template <byte_sink S>
+export template <byte_sink S>
 [[nodiscard]] mutable_byte_span prepare(S &out, std::size_t minimum) {
   mutable_byte_span space;
   if constexpr (requires {
@@ -66,27 +48,9 @@ template <byte_sink S>
   return space.size() >= minimum ? space : mutable_byte_span{};
 }
 
-template <class R>
-concept byte_range =
-    std::ranges::contiguous_range<R> && std::ranges::sized_range<R> &&
-    std::ranges::borrowed_range<R> &&
-    !std::is_volatile_v<
-        std::remove_reference_t<std::ranges::range_reference_t<R>>> &&
-    (std::same_as<std::ranges::range_value_t<R>, std::byte> ||
-     std::same_as<std::ranges::range_value_t<R>, char> ||
-     std::same_as<std::ranges::range_value_t<R>, unsigned char> ||
-     std::same_as<std::ranges::range_value_t<R>, signed char> ||
-     std::same_as<std::ranges::range_value_t<R>, char8_t>);
-
-template <byte_range R> [[nodiscard]] byte_span as_byte_span(R &&data) {
-  return std::as_bytes(std::span{data});
-}
-} // namespace mbytes
-
-namespace mbytes::detail {
 struct project_bytes {
   template <byte_range R> byte_span operator()(R &&r) const {
-    return as_byte_span(std::forward<R>(r));
+    return mbytes::as_byte_span(std::forward<R>(r));
   }
 };
 
@@ -188,12 +152,10 @@ template <byte_input C> void consume_chunk(C &input, std::size_t n) {
 
 template <class T>
 concept integer = std::unsigned_integral<T> && !std::same_as<T, bool>;
-} // namespace mbytes::detail
 
-export namespace mbytes {
 // Forward ranges provide stable payloads across copies and increments.
 // Single-pass ranges only have to keep the current payload stable.
-template <std::ranges::input_range R, class F = detail::project_bytes>
+export template <std::ranges::input_range R, class F = project_bytes>
   requires std::ranges::borrowed_range<R> &&
            (std::ranges::forward_range<R> ? std::copyable<F>
                                           : std::move_constructible<F>) &&
@@ -202,14 +164,14 @@ template <std::ranges::input_range R, class F = detail::project_bytes>
                         byte_span>
 [[nodiscard]] auto from_chunks(R &&parts, F project = {}) {
   if constexpr (std::ranges::forward_range<R>)
-    return detail::chunk_cursor(std::ranges::begin(parts),
-                                std::ranges::end(parts), std::move(project));
+    return chunk_cursor(std::ranges::begin(parts), std::ranges::end(parts),
+                        std::move(project));
   else
-    return detail::input_chunks(std::ranges::begin(parts),
-                                std::ranges::end(parts), std::move(project));
+    return input_chunks(std::ranges::begin(parts), std::ranges::end(parts),
+                        std::move(project));
 }
 
-template <forward_byte_cursor C>
+export template <forward_byte_cursor C>
 class chunks_view : public std::ranges::view_interface<chunks_view<C>> {
   C start_;
 
@@ -236,12 +198,12 @@ public:
   auto end() const { return std::default_sentinel; }
 };
 
-template <forward_byte_cursor C> [[nodiscard]] auto chunks(C input) {
+export template <forward_byte_cursor C> [[nodiscard]] auto chunks(C input) {
   return chunks_view<C>(std::move(input));
 }
 
 // Consume accepted chunks and return the position of the first rejected one.
-template <byte_input C, class F>
+export template <byte_input C, class F>
   requires std::invocable<F &, const byte_span &> &&
            std::convertible_to<std::invoke_result_t<F &, const byte_span &>,
                                bool>
@@ -250,12 +212,12 @@ C for_each_chunk_while(C input, F &&accept) {
     const auto part = input.chunk();
     if (part.empty() || !std::invoke(accept, part))
       break;
-    detail::consume_chunk(input, part.size());
+    mbytes::consume_chunk(input, part.size());
   }
   return input;
 }
 
-template <forward_byte_cursor C> class bytes_view {
+export template <forward_byte_cursor C> class bytes_view {
   C start_;
   std::size_t left_;
 
@@ -288,14 +250,14 @@ public:
   auto chunks() const { return mbytes::chunks(*this); }
 };
 
-template <forward_byte_cursor C>
+export template <forward_byte_cursor C>
 [[nodiscard]] auto take_prefix(C &input, std::size_t n) {
   return bytes_view<C>::take(input, n);
 }
 
 // Check availability before writing the destination. For unsized input, stop
 // probing once the requested prefix fits.
-template <forward_byte_cursor C>
+export template <forward_byte_cursor C>
 [[nodiscard]] bool read_exact(C &input, mutable_byte_span out) {
   if constexpr (sized_byte_cursor<C>) {
     if (out.size() > input.remaining())
@@ -316,7 +278,7 @@ template <forward_byte_cursor C>
 }
 
 // A non-owning, single-position handle for non-template parser interfaces.
-class reader_ref {
+export class reader_ref {
   struct operations {
     byte_span (*chunk)(const void *);
     bool (*advance)(void *, std::size_t);
@@ -347,12 +309,13 @@ public:
   }
 };
 
-[[nodiscard]] inline bool read_exact(reader_ref &input, mutable_byte_span out) {
+export [[nodiscard]] inline bool read_exact(reader_ref &input,
+                                            mutable_byte_span out) {
   return input.read_exact(out);
 }
 
 // Borrow the sink and dispatch only the operations used by the encoder.
-class writer_ref {
+export class writer_ref {
   struct operations {
     mutable_byte_span (*tail)(void *);
     mutable_byte_span (*prepare)(void *, std::size_t);
@@ -384,7 +347,8 @@ public:
   [[nodiscard]] bool commit(std::size_t n) { return ops_->commit(state_, n); }
 };
 
-template <byte_input C, byte_sink S> std::size_t copy_to(C &input, S &output) {
+export template <byte_input C, byte_sink S>
+std::size_t copy_to(C &input, S &output) {
   std::size_t copied = 0;
   for (;;) {
     auto part = input.chunk();
@@ -398,13 +362,13 @@ template <byte_input C, byte_sink S> std::size_t copy_to(C &input, S &output) {
     std::memcpy(dst.data(), part.data(), n);
     if (!output.commit(n))
       break;
-    detail::consume_chunk(input, n);
+    mbytes::consume_chunk(input, n);
     copied += n;
   }
   return copied;
 }
 
-template <forward_byte_cursor A, forward_byte_cursor B>
+export template <forward_byte_cursor A, forward_byte_cursor B>
 [[nodiscard]] std::strong_ordering compare(A a, B b) {
   while (!a.chunk().empty() && !b.chunk().empty()) {
     auto x = a.chunk(), y = b.chunk();
@@ -416,9 +380,7 @@ template <forward_byte_cursor A, forward_byte_cursor B>
   }
   return a.chunk().size() <=> b.chunk().size();
 }
-} // namespace mbytes
 
-namespace mbytes::detail {
 template <integer T, bool Little, class C>
 std::optional<T> read_integer(C &input) {
   std::array<std::byte, sizeof(T)> buf;
@@ -431,18 +393,16 @@ std::optional<T> read_integer(C &input) {
   }
   return result;
 }
-} // namespace mbytes::detail
 
-export namespace mbytes {
-template <detail::integer T, class C>
+export template <integer T, class C>
   requires(forward_byte_cursor<C> || std::same_as<C, reader_ref>)
 [[nodiscard]] std::optional<T> read_be(C &input) {
-  return detail::read_integer<T, false>(input);
+  return mbytes::read_integer<T, false>(input);
 }
 
-template <detail::integer T, class C>
+export template <integer T, class C>
   requires(forward_byte_cursor<C> || std::same_as<C, reader_ref>)
 [[nodiscard]] std::optional<T> read_le(C &input) {
-  return detail::read_integer<T, true>(input);
+  return mbytes::read_integer<T, true>(input);
 }
 } // namespace mbytes

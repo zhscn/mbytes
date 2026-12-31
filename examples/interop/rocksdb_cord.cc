@@ -1,14 +1,8 @@
 #include <absl/strings/cord.h>
 #include <absl/strings/cord_buffer.h>
-#include <compare>
-#include <cstddef>
-#include <memory>
-#include <ranges>
 #include <rocksdb/slice.h>
-#include <span>
-#include <string_view>
-#include <utility>
 
+import std;
 import mbytes;
 
 struct cord_sink {

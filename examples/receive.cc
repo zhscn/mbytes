@@ -1,11 +1,4 @@
-#include <array>
-#include <cstddef>
-#include <cstdint>
-#include <cstdio>
-#include <memory_resource>
-#include <span>
-#include <utility>
-
+import std;
 import mbytes;
 
 int main() {

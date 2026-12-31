@@ -17,11 +17,7 @@ Here a two-byte length crosses a fragment boundary. The last fragment also
 contains the start of the next frame.
 
 ```cpp
-#include <array>
-#include <compare>
-#include <cstdint>
-#include <string_view>
-
+import std;
 import mbytes;
 
 int main() {
@@ -223,10 +219,21 @@ unchanged. After a successful `writev`, advance by the actual number of bytes
 written, then refill for the next call. Keep the source stable and use the
 descriptors only for output.
 
+## Toolchain requirements
+
+The library uses C++20 language features and imports the standard library
+as a module. C++23 standardizes `import std;`. For the C++20 mode used here,
+choose a toolchain that also provides the module in that mode, such as
+Clang 23 with libc++ or GCC 16 with libstdc++. Install the library's module
+sources and manifest (`libc++.modules.json` or `libstdc++.modules.json`).
+Clang also needs a matching `clang-scan-deps`.
+
+Import `std` in each consumer that uses standard library names. Both build
+systems compile the standard library module for the selected configuration.
+
 ## Build with CMake
 
-Use CMake 3.30 or newer, Ninja with module scanning, and a matching module-capable
-compiler and standard library. Clang needs a matching `clang-scan-deps`.
+Use CMake 4.5 or newer and Ninja 1.11 or newer for module discovery.
 
 ```sh
 cmake -S . -B build/clang -G Ninja -DCMAKE_CXX_COMPILER=/usr/bin/clang++ -DCMAKE_CXX_FLAGS=-stdlib=libc++

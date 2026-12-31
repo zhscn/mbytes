@@ -1,19 +1,12 @@
-module;
-#include <atomic>
-#include <cstddef>
-#include <limits>
-#include <memory>
-#include <mutex>
-#include <optional>
-#include <span>
-#include <utility>
+module mbytes:pool.impl;
 
-module mbytes;
+import std;
+import :buffer;
 
 namespace mbytes {
-struct buffer_pool::state final : detail::control_block {
-  struct slot final : detail::control_block {
-    detail::owner_ref pool;
+struct buffer_pool::state final : control_block {
+  struct slot final : control_block {
+    owner_ref pool;
     slot *next = nullptr;
     slot() noexcept : control_block(recycle, 0) {}
   };
@@ -30,7 +23,7 @@ struct buffer_pool::state final : detail::control_block {
             [](control_block *p) noexcept { delete static_cast<state *>(p); }),
         slab(std::move(storage)), slot_size(size) {
     if (!size || !slab.empty() || !slab.capacity() || slab.capacity() % size)
-      detail::range_error();
+      invalid_buffer_range();
     free = slab.capacity() / size;
     slots = std::make_unique<slot[]>(free);
     for (std::size_t i = 0; i < free; ++i) {
@@ -55,7 +48,7 @@ struct buffer_pool::state final : detail::control_block {
 namespace {
 bytes_mut make_slab(std::size_t count, std::size_t size) {
   if (!size || !count || count > std::numeric_limits<std::size_t>::max() / size)
-    detail::range_error();
+    invalid_buffer_range();
   return bytes_mut::allocate(count * size);
 }
 } // namespace
@@ -89,6 +82,6 @@ std::optional<bytes_mut> buffer_pool::try_acquire() const {
   auto index = static_cast<std::size_t>(entry - pool->slots.get());
   auto space = pool->slab.writable_tail().subspan(index * pool->slot_size,
                                                   pool->slot_size);
-  return bytes_mut(space, 0, detail::owner_ref(entry));
+  return bytes_mut(space, 0, owner_ref(entry));
 }
 } // namespace mbytes

@@ -1,12 +1,9 @@
-module;
-#include <algorithm>
-#include <cstddef>
-#include <limits>
-#include <memory_resource>
-#include <span>
-#include <utility>
+module mbytes:chain.impl;
 
-module mbytes;
+import std;
+import :buffer;
+import :protocol;
+import :chain;
 
 namespace mbytes {
 buffer_chain::buffer_chain(buffer_chain &&other) noexcept
@@ -38,7 +35,7 @@ void buffer_chain::insert(bytes part, bool front) {
   if (part.empty())
     return;
   if (part.size() > std::numeric_limits<std::size_t>::max() - size_)
-    detail::range_error();
+    invalid_buffer_range();
   auto *p = grow(count_ + 1);
   if (front)
     std::move_backward(p, p + count_, p + count_ + 1);
@@ -49,7 +46,7 @@ void buffer_chain::insert(bytes part, bool front) {
 
 buffer_chain buffer_chain::split_to(std::size_t n) {
   if (n > size_)
-    detail::range_error();
+    invalid_buffer_range();
   if (n == size_)
     return std::move(*this);
   buffer_chain prefix;

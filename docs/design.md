@@ -144,7 +144,7 @@ owners, partial writes and completion callbacks.
 ## Share the lifetime of a region
 
 A `bytes` handle stores a span and an intrusive pointer. `bytes_mut` also
-tracks the committed length. The [internal control block](../src/mbytes.cppm)
+tracks the committed length. The [internal control block](../src/buffer.cppm)
 contains one atomic strong count and a final release function. The function
 determines how to release the backing allocation or return a slot. External
 types keep their native destruction protocol.
@@ -193,8 +193,34 @@ slots hold no reference to the pool. A thread can acquire the slot again
 as soon as the lock is released, so the returning thread finishes all
 access to the slot before unlocking.
 
-The primary module re-exports the protocol partition. `import mbytes;`
-provides the algorithms and owning buffers together. `import mbytes.posix;`
-adds the platform-specific send adapter. [Third-party examples](../examples/interop/README.md)
-import the public module from ordinary translation units so the application's
-choice of transport stays outside the library.
+## Module boundaries and name lookup
+
+A parser over borrowed data only needs the cursor protocol. The owning
+buffers can also be used independently of the parser. The
+[primary interface](../src/mbytes.cppm) re-exports four partitions so
+consumers can use both through `import mbytes;`.
+
+| Partition | Responsibility | Direct partition imports |
+| --- | --- | --- |
+| [`:span`](../src/span.cppm) | Byte spans and contiguous ranges | None |
+| [`:protocol`](../src/protocol.cppm) | Cursor and sink concepts, adapters and algorithms | `:span` |
+| [`:buffer`](../src/buffer.cppm) | Ownership, mutable and immutable buffers, pool API | `:span` |
+| [`:chain`](../src/chain.cppm) | Buffer chains and cursors over owned storage | `:span`, `:buffer`, `:protocol` |
+
+Each implementation partition imports the declarations it uses. For
+example, [the pool](../src/pool.cc) imports `:buffer`. Editing a parser
+algorithm leaves the pool's compile inputs unchanged.
+
+Public declarations carry `export` inside `namespace mbytes`. Importers
+can use the cursor returned by `from_chunks` through `auto` even though
+its concrete type name is internal. Keeping that type in `mbytes` lets
+argument-dependent lookup find `read_be` and `take_prefix`. When calling
+these algorithms on a transport's own cursor, qualify them with `mbytes::`.
+The cursor's associated namespaces depend on its type.
+
+Each unit that uses standard library names imports `std` privately.
+[The POSIX module](../src/posix.cppm) includes `<sys/uio.h>` in its global
+module fragment and re-exports `mbytes` alongside the send adapter.
+[Third-party examples](../examples/interop/README.md) import the public
+module from ordinary translation units so the application's choice of
+transport stays outside the library.

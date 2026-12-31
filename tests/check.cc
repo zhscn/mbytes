@@ -1,22 +1,4 @@
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <cstddef>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <limits>
-#include <memory>
-#include <memory_resource>
-#include <optional>
-#include <span>
-#include <stdexcept>
-#include <string_view>
-#include <thread>
-#include <type_traits>
-#include <utility>
-#include <vector>
-
+import std;
 import mbytes;
 
 namespace {
@@ -26,7 +8,7 @@ using std::byte;
 #define CHECK(e)                                                               \
   do {                                                                         \
     if (!(e)) {                                                                \
-      std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #e);             \
+      std::cerr << __FILE__ << ':' << __LINE__ << ": " #e "\n";                \
       std::abort();                                                            \
     }                                                                          \
   } while (false)

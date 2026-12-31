@@ -1,14 +1,4 @@
-#include <array>
-#include <cstddef>
-#include <cstdio>
-#include <cstdlib>
-#include <limits>
-#include <memory_resource>
-#include <new>
-#include <span>
-#include <string_view>
-#include <utility>
-
+import std;
 import mbytes;
 
 namespace {
@@ -18,7 +8,7 @@ using namespace std::literals;
 #define CHECK(e)                                                               \
   do {                                                                         \
     if (!(e)) {                                                                \
-      std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #e);             \
+      std::cerr << __FILE__ << ':' << __LINE__ << ": " #e "\n";                \
       std::abort();                                                            \
     }                                                                          \
   } while (false)

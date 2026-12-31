@@ -1,35 +1,33 @@
-#include <algorithm>
-#include <array>
-#include <compare>
-#include <concepts>
-#include <cstddef>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <functional>
-#include <limits>
-#include <ranges>
-#include <span>
-#include <sstream>
-#include <string>
-#include <string_view>
-#include <utility>
-#include <vector>
-
+import std;
 import mbytes;
 
 namespace {
-using namespace mbytes;
-using namespace std::literals;
-using std::byte;
-
 #define CHECK(e)                                                               \
   do {                                                                         \
     if (!(e)) {                                                                \
-      std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #e);             \
+      std::cerr << __FILE__ << ':' << __LINE__ << ": " #e "\n";                \
       std::abort();                                                            \
     }                                                                          \
   } while (false)
+
+// Before the using-directive below, only ADL can find the
+// operations on the cursor returned by from_chunks.
+void cursor_lookup() {
+  std::array<std::string_view, 2> parts{"a", "bc"};
+  auto input = mbytes::from_chunks(parts);
+  CHECK(read_be<std::uint16_t>(input) == 0x6162);
+  auto tail = take_prefix(input, 1);
+  CHECK(tail && tail->remaining() == 1 && input.chunk().empty());
+  std::istringstream data("chunk");
+  auto stream = std::views::istream<std::string>(data);
+  auto rest = for_each_chunk_while(mbytes::from_chunks(stream),
+                                   [](auto part) { return part.size() == 5; });
+  CHECK(rest.chunk().empty());
+}
+
+using namespace mbytes;
+using namespace std::literals;
+using std::byte;
 
 template <class T>
 concept can_borrow = requires(T &&t) { make_cursor(std::forward<T>(t)); };
@@ -238,6 +236,7 @@ void reserve_field() {
 } // namespace
 
 int main() {
+  cursor_lookup();
   splits();
   projection();
   sinks();

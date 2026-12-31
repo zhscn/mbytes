@@ -7,11 +7,12 @@ with status zero on success.
 
 ## Prerequisites
 
-Use Linux, Ninja 1.11 or newer, CMake 3.30 or newer, and a compiler with C++
-module scanning. Clang needs its matching `clang-scan-deps`. The commands
-use the system libstdc++ so the examples can link to the distribution's C++
-libraries. Set `deps` to the directory containing the checkouts for the
-example you want to run. Only that example's dependencies are required.
+Use Linux, Ninja 1.11 or newer, CMake 4.5 or newer and a
+[toolchain that supports `import std;` in C++20](../../README.md#toolchain-requirements).
+The commands use the system libstdc++ and its module sources so the
+examples can link to the distribution's C++ libraries. Set `deps` to
+the directory containing the checkouts for the example you want to run.
+Only that example's dependencies are required.
 
 Run these commands from the repository root. Select a matching C and C++
 compiler pair because Folly uses both languages for its platform checks.

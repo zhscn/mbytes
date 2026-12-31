@@ -1,0 +1,94 @@
+export module mbytes:chain;
+
+import std;
+import :span;
+import :buffer;
+import :protocol;
+
+namespace mbytes {
+export class buffer_chain {
+  static constexpr std::size_t inline_count = 4;
+  std::array<bytes, inline_count> local_;
+  std::vector<bytes> heap_;
+  std::size_t count_ = 0;
+  std::size_t size_ = 0;
+
+  bytes *grow(std::size_t n);
+  void insert(bytes part, bool front);
+  bytes coalesce_impl(std::pmr::memory_resource *resource) const;
+
+public:
+  buffer_chain() = default;
+  buffer_chain(const buffer_chain &) = delete;
+  buffer_chain &operator=(const buffer_chain &) = delete;
+  buffer_chain(buffer_chain &&other) noexcept;
+  buffer_chain &operator=(buffer_chain &&other) noexcept;
+
+  std::span<const bytes> segments() const && = delete;
+  std::span<const bytes> segments() const & noexcept {
+    return {heap_.empty() ? local_.data() : heap_.data(), count_};
+  }
+  std::size_t segment_count() const noexcept { return count_; }
+  std::size_t size() const noexcept { return size_; }
+  bool empty() const noexcept { return size_ == 0; }
+
+  void append(bytes part) { insert(std::move(part), false); }
+  void prepend(bytes part) { insert(std::move(part), true); }
+  [[nodiscard]] buffer_chain split_to(std::size_t n);
+  [[nodiscard]] bytes coalesce() const { return coalesce_impl(nullptr); }
+  [[nodiscard]] bytes coalesce(std::pmr::memory_resource &resource) const {
+    return coalesce_impl(&resource);
+  }
+};
+
+// A cursor borrows a stable source. Copies track their positions independently.
+export class cursor {
+  byte_span chunk_;
+  std::span<const bytes> rest_;
+  std::size_t remaining_ = 0;
+
+  void next() noexcept;
+
+public:
+  explicit cursor(byte_span input) noexcept
+      : chunk_(input), remaining_(input.size()) {}
+  explicit cursor(const bytes &input) noexcept : cursor(input.view()) {}
+  explicit cursor(const buffer_chain &input) noexcept
+      : rest_(input.segments()), remaining_(input.size()) {
+    next();
+  }
+  template <std::ranges::contiguous_range R>
+    requires(!std::ranges::borrowed_range<R>)
+  cursor(R &&) = delete;
+  cursor(const bytes &&) = delete;
+  cursor(const buffer_chain &&) = delete;
+
+  std::size_t remaining() const noexcept { return remaining_; }
+  byte_span chunk() const noexcept { return chunk_; }
+  [[nodiscard]] bool advance(std::size_t n) noexcept;
+  [[nodiscard]] bool read_exact(mutable_byte_span out) noexcept;
+
+  template <integer T> std::optional<T> read_be() noexcept {
+    return mbytes::read_be<T>(*this);
+  }
+  template <integer T> std::optional<T> read_le() noexcept {
+    return mbytes::read_le<T>(*this);
+  }
+};
+
+export [[nodiscard]] inline cursor make_cursor(const bytes &b) noexcept {
+  return cursor(b);
+}
+export [[nodiscard]] inline cursor make_cursor(const bytes_mut &b) noexcept {
+  return cursor(b.view());
+}
+export [[nodiscard]] inline cursor make_cursor(const buffer_chain &b) noexcept {
+  return cursor(b);
+}
+export cursor make_cursor(const bytes &&) = delete;
+export cursor make_cursor(const bytes_mut &&) = delete;
+export cursor make_cursor(const buffer_chain &&) = delete;
+export template <byte_range R> [[nodiscard]] cursor make_cursor(R &&r) {
+  return cursor(mbytes::as_byte_span(std::forward<R>(r)));
+}
+} // namespace mbytes

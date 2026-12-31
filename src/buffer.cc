@@ -1,21 +1,11 @@
-module;
-#include <algorithm>
-#include <bit>
-#include <cstddef>
-#include <cstdlib>
-#include <cstring>
-#include <limits>
-#include <memory>
-#include <memory_resource>
-#include <new>
-#include <span>
-#include <stdexcept>
-#include <utility>
+module mbytes:buffer.impl;
 
-module mbytes;
+import std;
+import :span;
+import :buffer;
 
 namespace mbytes {
-void detail::range_error() {
+void invalid_buffer_range() {
 #ifdef __cpp_exceptions
   throw std::out_of_range("mbytes: invalid buffer range");
 #else
@@ -55,7 +45,7 @@ bool bytes::try_extend(const bytes &suffix) noexcept {
 
 bytes bytes::slice(std::size_t offset, std::size_t length) const {
   if (offset > size() || length > size() - offset)
-    detail::range_error();
+    invalid_buffer_range();
   if (!length)
     return {};
   return {view_.subspan(offset, length), owner_};
@@ -71,7 +61,7 @@ bytes bytes::split_to(std::size_t n) {
 
 void bytes::remove_prefix(std::size_t n) {
   if (n > size())
-    detail::range_error();
+    invalid_buffer_range();
   if (n == size())
     *this = {};
   else
@@ -88,11 +78,9 @@ bytes_mut &bytes_mut::operator=(bytes_mut &&other) noexcept {
 }
 
 namespace {
-using detail::control_block;
-
 std::size_t allocation_size(std::size_t capacity, std::size_t extra) {
   if (capacity > std::numeric_limits<std::size_t>::max() - extra)
-    detail::range_error();
+    invalid_buffer_range();
   return capacity + extra;
 }
 
@@ -130,14 +118,14 @@ bytes_mut bytes_mut::allocate(std::size_t capacity) {
     std::destroy_at(p);
     ::operator delete(p);
   });
-  return {{base + offset, capacity}, 0, detail::owner_ref(block)};
+  return {{base + offset, capacity}, 0, owner_ref(block)};
 }
 
 bytes_mut bytes_mut::allocate(std::size_t capacity,
                               std::pmr::memory_resource &resource,
                               std::size_t alignment) {
   if (!std::has_single_bit(alignment))
-    detail::range_error();
+    invalid_buffer_range();
   if (!capacity)
     return {};
   alignment = std::max(alignment, alignof(resource_block));
@@ -146,7 +134,7 @@ bytes_mut bytes_mut::allocate(std::size_t capacity,
   auto *base = static_cast<std::byte *>(resource.allocate(total, alignment));
   auto *block = ::new (base + capacity + padding)
       resource_block(resource, base, total, alignment);
-  return {{base, capacity}, 0, detail::owner_ref(block)};
+  return {{base, capacity}, 0, owner_ref(block)};
 }
 
 bool bytes_mut::commit(std::size_t n) noexcept {
@@ -167,7 +155,7 @@ bool bytes_mut::append(byte_span input) noexcept {
 
 bytes_mut bytes_mut::split_to(std::size_t n) {
   if (n > size_)
-    detail::range_error();
+    invalid_buffer_range();
   if (!n)
     return {};
   auto tail = split_off(n);
@@ -178,7 +166,7 @@ bytes_mut bytes_mut::split_to(std::size_t n) {
 
 bytes_mut bytes_mut::split_off(std::size_t offset) {
   if (offset > capacity())
-    detail::range_error();
+    invalid_buffer_range();
   if (!offset)
     return std::move(*this);
   if (offset == capacity())

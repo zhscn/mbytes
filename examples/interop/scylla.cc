@@ -1,11 +1,7 @@
-#include <cstddef>
-#include <string_view>
-#include <utility>
-#include <vector>
-
 #include "utils/fragment_range.hh"
 #include "utils/fragmented_temporary_buffer.hh"
 
+import std;
 import mbytes;
 
 template <FragmentedView V> class scylla_cursor {

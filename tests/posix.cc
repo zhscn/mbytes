@@ -1,18 +1,13 @@
-#include <array>
-#include <cstddef>
-#include <cstdio>
-#include <cstdlib>
-#include <span>
-#include <string_view>
 #include <sys/uio.h>
 #include <unistd.h>
 
+import std;
 import mbytes.posix;
 
 namespace {
 void check(bool ok) {
   if (!ok) {
-    std::fputs("vectored I/O check failed\n", stderr);
+    std::cerr << "vectored I/O check failed\n";
     std::abort();
   }
 }

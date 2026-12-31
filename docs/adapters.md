@@ -17,7 +17,7 @@ cursor alone cannot extend the lifetime of the payload.
 | A caller-supplied arena or slab | [Supply the payload storage](#supply-the-payload-storage). |
 | A receive slot with a release callback | [Adopt the slot](#retain-a-receive-slot) and freeze the initialized prefix. |
 
-The C++ examples below are separate translation units that import `mbytes`.
+The C++ examples below are standalone programs that import `std` and `mbytes`.
 For a complete build, see [CMake](../README.md#build-with-cmake) or
 [Buckmod](../README.md#build-with-buck2). The [interop programs](../examples/interop/README.md)
 exercise real transport types.
@@ -29,12 +29,7 @@ length can cross a boundary. The parser must consume a frame only when its
 entire body is available.
 
 ```cpp
-#include <array>
-#include <compare>
-#include <cstdint>
-#include <optional>
-#include <string_view>
-
+import std;
 import mbytes;
 
 struct packet {
@@ -99,12 +94,7 @@ region. A span into a temporary returned by value will dangle if the
 temporary owns the bytes.
 
 ```cpp
-#include <cstddef>
-#include <ranges>
-#include <sstream>
-#include <string>
-#include <utility>
-
+import std;
 import mbytes;
 
 int main() {
@@ -159,11 +149,7 @@ commit may leave bytes in the spare area, so readers must respect the
 published length.
 
 ```cpp
-#include <array>
-#include <cstddef>
-#include <span>
-#include <string_view>
-
+import std;
 import mbytes;
 
 struct window {
@@ -222,12 +208,7 @@ writable lease, `bytes_mut::from_owner` treats the projected length as
 capacity and publishes zero bytes initially.
 
 ```cpp
-#include <array>
-#include <cstddef>
-#include <memory>
-#include <span>
-#include <utility>
-
+import std;
 import mbytes;
 
 struct page {
@@ -285,11 +266,7 @@ The example models a single-threaded pool with a slot that becomes reusable
 only after the last slice is released.
 
 ```cpp
-#include <array>
-#include <cstddef>
-#include <memory>
-#include <utility>
-
+import std;
 import mbytes;
 
 struct slot {

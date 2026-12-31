@@ -1,20 +1,19 @@
 module;
-#include <cstddef>
-#include <limits>
-#include <span>
 #include <sys/uio.h>
 
 export module mbytes.posix;
+
+import std;
 export import mbytes;
 
-export namespace mbytes {
-struct iov_batch {
+namespace mbytes {
+export struct iov_batch {
   std::size_t count;
   std::size_t size;
 };
 
 // POSIX reuses the writable iovec type for writev. These spans are send-only.
-template <forward_byte_cursor C>
+export template <forward_byte_cursor C>
 [[nodiscard]] iov_batch
 fill_iov(C input, std::span<iovec> out) noexcept(noexcept(input.chunk()) &&
                                                  noexcept(input.advance(0))) {
