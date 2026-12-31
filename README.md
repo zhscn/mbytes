@@ -1,38 +1,108 @@
 # mbytes
 
-Use `import mbytes;` to share immutable C++20 byte ranges, receive into disjoint
-writable ranges, and parse segmented messages. The core depends on the C++
-standard library. On POSIX systems, `import mbytes.posix;` also exposes a
-send-side `iovec` adapter and re-exports the core.
+Use `import mbytes;` to parse C++20 byte buffers in place. A parser can read
+a contiguous string, a chain of shared buffers or a transport's own fragments
+through the same cursor operations. The core uses the C++ standard library.
+On POSIX, `import mbytes.posix;` also exposes a send-side `iovec` adapter
+and re-exports the core.
 
-A receiver can parse a length prefix and forward the original segments to
-`writev`. This example prepares the descriptors. The frame must stay alive
-through the write.
+- [Design decisions](docs/design.md) explain how ownership, cursor capabilities
+  and bounded views fit together.
+- [Adapt a third-party buffer](docs/adapters.md) covers projections, cursor
+  wrappers, short writes and externally managed memory.
+- [Build the interop examples](examples/interop/README.md) with Folly and
+  standalone Asio or with ScyllaDB and Seastar.
+
+Here a two-byte length crosses a fragment boundary. The last fragment also
+contains the start of the next frame.
 
 ```cpp
 #include <array>
+#include <compare>
 #include <cstdint>
-#include <sys/uio.h>
-#include <utility>
-#include <vector>
+#include <string_view>
 
-import mbytes.posix;
+import mbytes;
 
 int main() {
-    std::vector<unsigned char> packet{0, 3, 'a', 'b', 'c'};
-    auto payload = mbytes::bytes::from_owner(std::move(packet));
-    auto header = payload.split_to(2);
-    auto length = mbytes::cursor(header).read_be<std::uint16_t>();
-    if (!length || *length != payload.size()) return 1;
-
-    mbytes::buffer_chain frame;
-    frame.append(std::move(header));
-    frame.append(std::move(payload));
-    std::array<iovec, 2> vec{};
-    auto batch = mbytes::fill_iov(mbytes::cursor(frame), vec);
-    return batch.count == 2 && batch.size == 5 ? 0 : 1;
+    using namespace std::literals;
+    std::array parts{"\0"sv, ""sv, "\003a"sv, "bcnext"sv};
+    auto input = mbytes::from_chunks(parts);
+    auto length = mbytes::read_be<std::uint16_t>(input);
+    if (!length) return 1;
+    auto body = mbytes::take_prefix(input, *length);
+    if (!body) return 1;
+    return mbytes::compare(*body, mbytes::make_cursor("abc"sv)) == 0 &&
+           mbytes::compare(input, mbytes::make_cursor("next"sv)) == 0 ? 0 : 1;
 }
 ```
+
+## Adapt an existing buffer
+
+Use `make_cursor(data)` for a contiguous byte or character range, `bytes`,
+`bytes_mut` or `buffer_chain`. Only the committed prefix of `bytes_mut` is
+readable. A raw character array includes its terminator. Use a string view
+when the terminator lies outside the message.
+
+Use `from_chunks(parts)` for a forward range of contiguous ranges. It skips
+empty fragments and discovers the next fragment as the cursor advances.
+For other descriptors, pass a copyable projection callable on a const object
+that returns `mbytes::byte_span`. A capturing lambda can be passed by
+`std::ref` if it outlives the cursor.
+
+```cpp
+auto input = mbytes::from_chunks(packets, [](const auto& packet) {
+    return mbytes::as_byte_span(packet.payload());
+});
+```
+
+Cursors and views borrow their input. Keep the descriptors, payloads and any
+referenced projection alive and stable through the last read. Projected spans
+must stay valid after the iterator moves. The factories accept lvalues and
+temporary borrowed ranges such as spans.
+
+A custom adapter can implement the following operations directly. The cursor
+holds the position, so parsers can advance independently of the buffer owner.
+
+| Concept | Contract |
+| --- | --- |
+| `byte_cursor` | `chunk() const` returns a `byte_span` over the current contiguous prefix. An empty span means end of input. `advance(n)` consumes exactly `n` bytes across fragments, or returns false and leaves the position unchanged. |
+| `forward_byte_cursor` | The cursor is copyable. Advancing a copy leaves other positions intact. |
+| `sized_byte_cursor` | `remaining() const` returns the exact number of unread bytes as `std::size_t`. |
+| `byte_sink` | `writable_tail()` returns a `mutable_byte_span`. `commit(n)` publishes the initialized prefix and returns true, or leaves the published length unchanged and returns false. |
+
+[The Folly and Asio example](examples/interop/folly_asio.cc) projects an
+`IOBuf` chain into a cursor, retains the owner until the asynchronous send
+completes and receives into `bytes_mut`. [The ScyllaDB example](examples/interop/scylla.cc)
+wraps a `FragmentedView` as a sized cursor. Both programs have an
+[independent CMake build](examples/interop/README.md). The default builds
+skip them.
+
+## Parse a frame
+
+`read_exact(input, out)`, `read_be<T>(input)` and `read_le<T>(input)`
+work across fragments. The integer readers return an optional unsigned
+integer. On short input the position and destination stay unchanged. With
+an unsized cursor, `read_exact` checks that the requested prefix fits before
+writing. To roll back several reads together, parse a copy of a forward
+cursor and assign it back only when the whole frame is available.
+
+`take_prefix(input, n)` advances a forward cursor and returns an optional
+`bytes_view` bounded to those bytes. A short input leaves the cursor in place.
+The view is itself a sized forward cursor. `body->chunks()` and `chunks(input)`
+give C++20 ranges of nonempty spans. `remaining()` counts bytes, while the
+range distance counts fragments. `for_each_chunk_while(input, accept)` stops
+at the first rejected span and returns a cursor at that position.
+`compare(a, b)` compares the byte sequences lexicographically. Both operations
+work on copies.
+
+Use `reader_ref` at a non-template parser boundary. Construct it from a live
+forward cursor lvalue. This move-only handle stores a pointer to the cursor
+and a pointer to its operations. Reads advance the original position.
+`copy_to(input, sink)` works with both typed and erased cursors. It returns
+the number of committed bytes and leaves the rest of the input unread.
+For both `read_exact` and `copy_to`, keep the destination disjoint from the
+source.
 
 ## Choose the ownership boundary
 
@@ -86,18 +156,14 @@ Keep memory registrations, remote access permissions and completion tracking
 in the transport. The [receive example](examples/receive.cc) models two
 sends holding references to the same payload.
 
-## Parse and send
+## Send a chain
 
 Chain operations move or share descriptors. `split_to(n)` can split a segment
 at the boundary. `coalesce()` shares a single segment and copies a multi-segment
 message into one allocation. Prepending or removing leading segments can move
 the remaining descriptors.
 
-Keep a cursor's input alive and unchanged while reading. `read_be<T>()` and
-`read_le<T>()` return an optional unsigned integer. `advance(n)` and
-`read_exact(out)` return a boolean. Insufficient input leaves the position and
-destination unchanged. The destination must be disjoint from the input.
-Validate untrusted lengths before calling slice, split or prefix operations.
+Validate lengths before slicing or splitting an owning buffer.
 Out-of-range arguments throw `std::out_of_range` in exception-enabled builds
 and abort when exceptions are disabled.
 
@@ -113,8 +179,8 @@ Use CMake 3.30 or newer, Ninja with module scanning, and a matching module-capab
 compiler and standard library. Clang needs a matching `clang-scan-deps`.
 
 ```sh
-cmake -S . -B build/clang -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS=-stdlib=libc++
-cmake -S . -B build/gcc -G Ninja -DCMAKE_CXX_COMPILER=g++
+cmake -S . -B build/clang -G Ninja -DCMAKE_CXX_COMPILER=/usr/bin/clang++ -DCMAKE_CXX_FLAGS=-stdlib=libc++
+cmake -S . -B build/gcc -G Ninja -DCMAKE_CXX_COMPILER=/usr/bin/g++
 for dir in build/clang build/gcc; do
     cmake --build "$dir"
     ctest --test-dir "$dir" --output-on-failure
@@ -122,26 +188,42 @@ done
 ```
 
 Consumers can use `add_subdirectory(path/to/mbytes)` and link to
-`mbytes::mbytes` or `mbytes::posix`. Examples and tests build only when
-mbytes is the top-level project.
+`mbytes::mbytes` or `mbytes::posix`. The receive example and tests build
+only when mbytes is the top-level project. Run `./build/clang/receive` to
+see when a receive slot returns to the pool.
 
 ## Build with Buck2
 
-The workspace bundles [rules_cppm](https://github.com/zhscn/rules_cppm) and
-uses DotSlash to run the pinned Buck2 release. Set the toolchain roots in
-the ignored `.buckconfig.local` when necessary.
+Install DotSlash and use the checked-in launchers. The Buckmod fork of Buck2
+provides `cxx_module` in its Prelude. This workspace uses
+`buckmod/rules_cpp_toolchain@0.2.1` as a development dependency to configure
+C++20. A consuming workspace supplies its own toolchain and configuration.
+
+```sh
+./buck2 mod check
+./buck2 test //... -c cxx.compiler=clang
+./buck2 test //... -c cxx.compiler=gcc
+./buck2 run //examples:receive -m release
+```
+
+The default compiler is Clang with libc++. GCC uses libstdc++. Both prefixes
+default to `/usr`. Override them in the ignored `.buckconfig.local` as needed.
 
 ```ini
-[rules_cppm]
+[cxx]
 llvm_prefix = /opt/llvm
 gcc_prefix = /usr
 ```
 
-```sh
-./buck2 test //... -c mbytes.compiler=clang
-./buck2 test //... -c mbytes.compiler=gcc
-./buck2 run //examples:receive -m release
+To consume a checkout at `vendor/mbytes`, add this entry to `deps` in the
+root project's `MODULE.bzl`.
+
+```python
+deps = {
+    "wire": local("vendor/mbytes", package = "buckmod/mbytes"),
+}
 ```
 
-Depend on `//:mbytes` or `//:posix` from a module-aware target in this
-workspace. Use the same compiler and runtime configuration throughout the graph.
+Run `./buck2 mod resolve` and depend on `wire//:mbytes` or `wire//:posix`
+from a module-aware target. Tests and examples belong to the standalone
+workspace.

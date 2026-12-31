@@ -1,28 +1,26 @@
 [cells]
 root = .
-rules_cppm = buck/rules_cppm
+buckmod = .buckmod/buckmod
 prelude = prelude
 toolchains = buck/toolchains
 none = none
 
-[cell_aliases]
-config = prelude
-ovr_config = prelude
-fbcode = none
-fbsource = none
-buck = none
-
 [external_cells]
-  prelude = bundled
+buckmod = bundled
+prelude = bundled
+
+[cell_mappings]
+buckmod = root
+prelude = toolchains,config=prelude,ovr_config=prelude,fbcode=none,fbcode_macros=none,fbsource=none,buck=none
+toolchains = root,prelude
 
 [build]
 execution_platforms = prelude//platforms:default
 
 [project]
-ignore = .git, build, .cache/clangd, .clice
+ignore = .git, build, .cache, .clice
 
 [parser]
 target_platform_detector_spec = target://...->prelude//platforms:default \
   target:prelude//...->prelude//platforms:default \
-  target:rules_cppm//...->prelude//platforms:default \
   target:toolchains//...->prelude//platforms:default

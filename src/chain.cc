@@ -1,7 +1,6 @@
 module;
 #include <algorithm>
 #include <cstddef>
-#include <cstring>
 #include <limits>
 #include <span>
 #include <utility>
@@ -111,14 +110,6 @@ bool cursor::advance(std::size_t n) noexcept {
 }
 
 bool cursor::read_exact(std::span<std::byte> out) noexcept {
-  if (out.size() > remaining_)
-    return false;
-  while (!out.empty()) {
-    auto step = std::min(out.size(), chunk_.size());
-    std::memcpy(out.data(), chunk_.data(), step);
-    out = out.subspan(step);
-    (void)advance(step);
-  }
-  return true;
+  return mbytes::read_exact(*this, out);
 }
 } // namespace mbytes

@@ -3,39 +3,39 @@
 {
   "name": "buck2",
   "platforms": {
-    "linux-x86_64": {
-      "size": 29112457,
+    "linux-aarch64": {
+      "size": 35793494,
       "hash": "sha256",
-      "digest": "1b30ef9c93a93c8df3db43c24f80a4f92e1f2caa2bbb5a7476d940e4c9465370",
-      "format": "zst",
-      "path": "buck2-x86_64-unknown-linux-gnu",
+      "digest": "3768af4dffd961a83944b3f868072037c2442a7651067d4602e132a82e9a6fd6",
+      "format": "tar.zst",
+      "path": "bin/buck2",
       "providers": [
         {
-          "url": "https://github.com/meta/buck2/releases/download/2026-12-15/buck2-x86_64-unknown-linux-gnu.zst"
+          "url": "https://github.com/buckmod/buck2/releases/download/2026-12-15.2/buck2-aarch64-unknown-linux-gnu.tar.zst"
         }
       ]
     },
-    "linux-aarch64": {
-      "size": 29013768,
+    "linux-x86_64": {
+      "size": 35734819,
       "hash": "sha256",
-      "digest": "9be5b9c9b362a78907d9b5b9c824b43c9af3c3bead76e3851c2630b8e60b4d94",
-      "format": "zst",
-      "path": "buck2-aarch64-unknown-linux-gnu",
+      "digest": "94976791451fde6afa20603d6f3b4c2e4d2c30c2d1ae3fc56fe4f9751f61f86c",
+      "format": "tar.zst",
+      "path": "bin/buck2",
       "providers": [
         {
-          "url": "https://github.com/meta/buck2/releases/download/2026-12-15/buck2-aarch64-unknown-linux-gnu.zst"
+          "url": "https://github.com/buckmod/buck2/releases/download/2026-12-15.2/buck2-x86_64-unknown-linux-gnu.tar.zst"
         }
       ]
     },
     "macos-aarch64": {
-      "size": 25364201,
+      "size": 30900548,
       "hash": "sha256",
-      "digest": "84378678f0745db798e765652390fe7b6bcf32867d03bd05cafdb520c448c564",
-      "format": "zst",
-      "path": "buck2-aarch64-apple-darwin",
+      "digest": "39fd65974056f49b3be9c280744e3ec41fccc4f6ab9d5f7d554891687dbc840c",
+      "format": "tar.zst",
+      "path": "bin/buck2",
       "providers": [
         {
-          "url": "https://github.com/meta/buck2/releases/download/2026-12-15/buck2-aarch64-apple-darwin.zst"
+          "url": "https://github.com/buckmod/buck2/releases/download/2026-12-15.2/buck2-aarch64-apple-darwin.tar.zst"
         }
       ]
     }

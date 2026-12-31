@@ -7,7 +7,7 @@ add_library(mbytes::mbytes ALIAS mbytes)
 target_compile_features(mbytes PUBLIC cxx_std_20)
 target_link_libraries(mbytes PRIVATE Threads::Threads)
 target_sources(mbytes
-    PUBLIC FILE_SET CXX_MODULES BASE_DIRS src FILES src/mbytes.cppm
+    PUBLIC FILE_SET CXX_MODULES BASE_DIRS src FILES src/mbytes.cppm src/protocol.cppm
     PRIVATE src/buffer.cc src/chain.cc src/pool.cc)
 
 if(UNIX)
@@ -25,6 +25,9 @@ if(PROJECT_IS_TOP_LEVEL)
         add_executable(check tests/check.cc)
         target_link_libraries(check PRIVATE mbytes Threads::Threads)
         add_test(NAME buffers COMMAND check)
+        add_executable(check_protocol tests/protocol.cc)
+        target_link_libraries(check_protocol PRIVATE mbytes)
+        add_test(NAME protocol COMMAND check_protocol)
         if(UNIX)
             add_executable(check_posix tests/posix.cc)
             target_link_libraries(check_posix PRIVATE mbytes_posix)

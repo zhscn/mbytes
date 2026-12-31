@@ -34,6 +34,17 @@ int main() {
   check(rest.count == 2 && rest.size == 7 && vec[0].iov_len == 3);
   check(vec[0].iov_base == chain.segments()[1].data() + 1);
 
+  std::array<std::string_view, 5> segments{"", "ab", "", "cdef", "next"};
+  auto projected = mbytes::from_chunks(segments);
+  auto frame = mbytes::take_prefix(projected, 5);
+  check(frame && projected.chunk().size() == 1);
+  auto one = mbytes::fill_iov(*frame, std::span{vec}.first(1));
+  check(one.count == 1 && one.size == 2 && frame->remaining() == 5);
+  check(frame->advance(1));
+  auto suffix = mbytes::fill_iov(*frame, vec);
+  check(suffix.count == 2 && suffix.size == 4 && vec[1].iov_len == 3);
+  check(vec[1].iov_base == segments[3].data());
+
   int fd[2];
   check(::pipe(fd) == 0);
   while (input.remaining()) {

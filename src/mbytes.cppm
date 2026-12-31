@@ -12,12 +12,10 @@ module;
 #include <vector>
 
 export module mbytes;
+export import :protocol;
 
 namespace mbytes::detail {
 [[noreturn]] void range_error();
-template <class T>
-concept integer = std::unsigned_integral<T> && !std::same_as<T, bool>;
-
 template <class F>
 concept release_fn =
     std::is_nothrow_invocable_v<F &> && std::is_nothrow_move_constructible_v<F>;
@@ -52,7 +50,7 @@ public:
       : data_(std::move(other.data_)), size_(std::exchange(other.size_, 0)) {}
   bytes &operator=(bytes &&other) noexcept;
 
-  static bytes copy(std::span<const std::byte> input);
+  static bytes copy(byte_span input);
 
   // The owner must keep its byte range stable until destruction.
   template <class T>
@@ -70,7 +68,7 @@ public:
   }
 
   template <detail::release_fn F>
-  static bytes adopt(std::span<const std::byte> region, F release) {
+  static bytes adopt(byte_span region, F release) {
     return {detail::adopt(region, std::move(release)), region.size()};
   }
 
@@ -78,8 +76,8 @@ public:
   const std::byte *data() const & noexcept { return data_.get(); }
   std::size_t size() const noexcept { return size_; }
   bool empty() const noexcept { return size_ == 0; }
-  std::span<const std::byte> view() const && = delete;
-  std::span<const std::byte> view() const & noexcept { return {data(), size_}; }
+  byte_span view() const && = delete;
+  byte_span view() const & noexcept { return {data(), size_}; }
 
   [[nodiscard]] bytes slice(std::size_t offset, std::size_t length) const;
   [[nodiscard]] bytes split_to(std::size_t n);
@@ -109,23 +107,21 @@ public:
   // The caller transfers exclusive access. Only committed bytes become
   // readable.
   template <detail::release_fn F>
-  static bytes_mut adopt(std::span<std::byte> region, F release) {
+  static bytes_mut adopt(mutable_byte_span region, F release) {
     return {detail::adopt(region, std::move(release)), 0, region.size()};
   }
 
   std::size_t size() const noexcept { return size_; }
   std::size_t capacity() const noexcept { return capacity_; }
   bool empty() const noexcept { return size_ == 0; }
-  std::span<std::byte> view() & noexcept { return {data_.get(), size_}; }
-  std::span<const std::byte> view() const && = delete;
-  std::span<const std::byte> view() const & noexcept {
-    return {data_.get(), size_};
-  }
-  std::span<std::byte> writable_tail() & noexcept {
+  mutable_byte_span view() & noexcept { return {data_.get(), size_}; }
+  byte_span view() const && = delete;
+  byte_span view() const & noexcept { return {data_.get(), size_}; }
+  mutable_byte_span writable_tail() & noexcept {
     return std::span{data_.get(), capacity_}.subspan(size_);
   }
   [[nodiscard]] bool commit(std::size_t n) noexcept;
-  [[nodiscard]] bool append(std::span<const std::byte> input) noexcept;
+  [[nodiscard]] bool append(byte_span input) noexcept;
   [[nodiscard]] bytes_mut split_to(std::size_t n);
   [[nodiscard]] bytes_mut split_off(std::size_t offset);
   [[nodiscard]] bytes freeze() && noexcept;
@@ -164,49 +160,54 @@ public:
 
 // A cursor borrows a stable source. Copies track their positions independently.
 class cursor {
-  std::span<const std::byte> chunk_;
+  byte_span chunk_;
   std::span<const bytes> rest_;
   std::size_t remaining_ = 0;
 
   void next() noexcept;
-  template <detail::integer T> std::optional<T> read(bool little) noexcept {
-    if (remaining_ < sizeof(T))
-      return std::nullopt;
-    T value = 0;
-    for (std::size_t i = 0; i < sizeof(T); ++i) {
-      const auto shift = 8 * (little ? i : sizeof(T) - i - 1);
-      value |= static_cast<T>(std::to_integer<T>(chunk_.front()) << shift);
-      chunk_ = chunk_.subspan(1);
-      if (chunk_.empty())
-        next();
-    }
-    remaining_ -= sizeof(T);
-    return value;
-  }
 
 public:
-  explicit cursor(std::span<const std::byte> input) noexcept
+  explicit cursor(byte_span input) noexcept
       : chunk_(input), remaining_(input.size()) {}
   explicit cursor(const bytes &input) noexcept : cursor(input.view()) {}
   explicit cursor(const buffer_chain &input) noexcept
       : rest_(input.segments()), remaining_(input.size()) {
     next();
   }
+  template <std::ranges::contiguous_range R>
+    requires(!std::ranges::borrowed_range<R>)
+  cursor(R &&) = delete;
   cursor(const bytes &&) = delete;
   cursor(const buffer_chain &&) = delete;
 
   std::size_t remaining() const noexcept { return remaining_; }
-  std::span<const std::byte> chunk() const noexcept { return chunk_; }
+  byte_span chunk() const noexcept { return chunk_; }
   [[nodiscard]] bool advance(std::size_t n) noexcept;
-  [[nodiscard]] bool read_exact(std::span<std::byte> out) noexcept;
+  [[nodiscard]] bool read_exact(mutable_byte_span out) noexcept;
 
   template <detail::integer T> std::optional<T> read_be() noexcept {
-    return read<T>(false);
+    return mbytes::read_be<T>(*this);
   }
   template <detail::integer T> std::optional<T> read_le() noexcept {
-    return read<T>(true);
+    return mbytes::read_le<T>(*this);
   }
 };
+
+[[nodiscard]] inline cursor make_cursor(const bytes &b) noexcept {
+  return cursor(b);
+}
+[[nodiscard]] inline cursor make_cursor(const bytes_mut &b) noexcept {
+  return cursor(b.view());
+}
+[[nodiscard]] inline cursor make_cursor(const buffer_chain &b) noexcept {
+  return cursor(b);
+}
+cursor make_cursor(const bytes &&) = delete;
+cursor make_cursor(const bytes_mut &&) = delete;
+cursor make_cursor(const buffer_chain &&) = delete;
+template <byte_range R> [[nodiscard]] cursor make_cursor(R &&r) {
+  return cursor(as_byte_span(std::forward<R>(r)));
+}
 
 class buffer_pool {
   struct state;

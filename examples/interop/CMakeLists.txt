@@ -1,0 +1,46 @@
+cmake_minimum_required(VERSION 3.30)
+project(mbytes_interop LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+add_subdirectory(../.. mbytes EXCLUDE_FROM_ALL)
+
+set(MBYTES_EXAMPLE "" CACHE STRING "Example to build")
+set_property(CACHE MBYTES_EXAMPLE PROPERTY STRINGS folly_asio scylla)
+if(MBYTES_EXAMPLE STREQUAL "folly_asio")
+    find_package(Threads REQUIRED)
+    find_path(ASIO_INCLUDE_DIR asio/io_context.hpp REQUIRED)
+    set(FOLLY_SOURCE_DIR "" CACHE PATH "Folly source checkout")
+    if(NOT EXISTS "${FOLLY_SOURCE_DIR}/folly/io/IOBuf.h")
+        message(FATAL_ERROR "Set FOLLY_SOURCE_DIR to the root of a Folly checkout")
+    endif()
+    set(FETCHCONTENT_FULLY_DISCONNECTED ON)
+    add_subdirectory("${FOLLY_SOURCE_DIR}" folly EXCLUDE_FROM_ALL)
+    add_executable(folly_asio folly_asio.cc)
+    target_include_directories(folly_asio PRIVATE "${ASIO_INCLUDE_DIR}")
+    target_link_libraries(folly_asio PRIVATE
+        mbytes::mbytes Folly::folly_io_iobuf Threads::Threads)
+elseif(MBYTES_EXAMPLE STREQUAL "scylla")
+    find_path(SCYLLA_SOURCE_DIR utils/fragmented_temporary_buffer.hh REQUIRED)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(SEASTAR REQUIRED seastar)
+    find_package(fmt CONFIG REQUIRED)
+    add_executable(scylla scylla.cc)
+    target_include_directories(scylla PRIVATE
+        "${SCYLLA_SOURCE_DIR}" ${SEASTAR_INCLUDE_DIRS})
+    # Use the header configuration for the view. Drop unused Seastar I/O
+    # functions so this program can run independently of the reactor.
+    list(FILTER SEASTAR_CFLAGS_OTHER INCLUDE REGEX "^-D")
+    target_compile_options(scylla PRIVATE
+        ${SEASTAR_CFLAGS_OTHER} -ffunction-sections -fdata-sections)
+    target_link_options(scylla PRIVATE LINKER:--gc-sections)
+    target_compile_definitions(scylla PRIVATE XXH_STATIC_LINKING_ONLY)
+    target_link_libraries(scylla PRIVATE mbytes::mbytes fmt::fmt)
+else()
+    message(FATAL_ERROR "Select -DMBYTES_EXAMPLE=folly_asio or -DMBYTES_EXAMPLE=scylla")
+endif()
+
+enable_testing()
+add_test(NAME "${MBYTES_EXAMPLE}" COMMAND "${MBYTES_EXAMPLE}")
+set_tests_properties("${MBYTES_EXAMPLE}" PROPERTIES TIMEOUT 15)

@@ -1,16 +1,5 @@
-load("@rules_cppm//:defs.bzl", "cxx_module_binary")
+load("//buck:tests.bzl", "module_test")
 
-cxx_module_binary(
-    name = "runner",
-    srcs = ["check.cc"],
-    deps = ["//:mbytes"],
-)
-
-cxx_module_binary(
-    name = "posix_runner",
-    srcs = ["posix.cc"],
-    deps = ["//:posix"],
-)
-
-sh_test(name = "check", test = ":runner", visibility = ["PUBLIC"])
-sh_test(name = "posix", test = ":posix_runner", visibility = ["PUBLIC"])
+module_test(name = "check", src = "check.cc")
+module_test(name = "protocol", src = "protocol.cc")
+module_test(name = "posix", src = "posix.cc", dep = "//:posix")
