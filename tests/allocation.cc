@@ -1,3 +1,5 @@
+#include <mbytes/ffi.h>
+
 import std;
 import mbytes;
 
@@ -92,6 +94,25 @@ int main() {
 
   buffer_pool pool(2, 64);
   before = calls;
+  {
+    auto slot = pool.try_acquire();
+    CHECK(slot && slot->append(as_byte_span("abcd"sv)));
+    auto *base = slot->view().data();
+    for (int i = 0; i < 10000; ++i)
+      *slot = bytes_mut::from_raw(std::move(*slot).into_raw());
+    auto writer = std::move(*slot).into_raw();
+    auto token = mbytes_mut_raw_freeze(&writer);
+    auto *owner = token.owner;
+    for (int i = 0; i < 10000; ++i) {
+      auto data = bytes::from_raw(mbytes_raw_clone(&token));
+      mbytes_raw_drop(&token);
+      CHECK(data.data() == base && data.size() == 4);
+      token = std::move(data).into_raw();
+      CHECK(token.owner == owner);
+    }
+    mbytes_raw_drop(&token);
+  }
+  CHECK(pool.available() == 2 && calls == before);
   for (int i = 0; i < 10000; ++i) {
     auto slot = pool.try_acquire();
     CHECK(slot && slot->append(as_byte_span("abcd"sv)));

@@ -22,8 +22,9 @@ Start by deciding whether the bytes outlive the current call:
 | Move-constructible owner or cache pin (`std::vector`, `rocksdb::PinnableSlice`, `hf3fs::DownwardBytes`) | `bytes::from_owner` / `bytes_mut::from_owner` | [Retain an External Owner](#6-retain-an-external-owner-with-from_owner) |
 | Raw span with a custom release hook (driver RX ring or custom pool slot) | `bytes::adopt` / `bytes_mut::adopt` | [Adopt Callback-Managed Memory](#7-adopt-callback-managed-memory) |
 | Custom arena (`std::pmr::memory_resource`) or preallocated DMA slab | `bytes_mut::allocate(..., resource, align)` or `buffer_pool(std::move(slab), slot_size)` | [Supply Custom Backing Storage](#8-supply-custom-backing-storage-and-async-lifetimes) |
+| Foreign code that keeps an mbytes buffer | `into_raw()` and `from_raw()` | [Transfer Ownership Across a C ABI](#9-transfer-ownership-across-a-c-abi) |
 
-All code snippets below are complete C++20 programs (`import std; import mbytes;`).
+The examples use C++20 modules. The C ABI example pairs a C++ caller with a C implementation.
 See [examples/interop/](../examples/interop/README.md) for runnable integrations
 against real third-party libraries.
 
@@ -666,3 +667,114 @@ Callback guarantees:
   does not immediately stop DMA. Retain both the memory registration and the
   `bytes` / `bytes_mut` handle until the transport confirms local (and, for
   RDMA, remote) access has ended.
+
+---
+
+## 9. Transfer Ownership Across a C ABI
+
+For a synchronous read, keep the C++ handle alive and lend the callee
+`data()` and `size()`. If the callee needs to keep the buffer, transfer its
+reference through [`<mbytes/ffi.h>`](../include/mbytes/ffi.h). The CMake
+`mbytes::mbytes` and Buck2 `//:mbytes` targets provide both the header and
+the C functions.
+
+| C++ handle | C token | What the receiver can do |
+| --- | --- | --- |
+| `bytes` | `mbytes_raw` | Read the current range, narrow it, or clone it for another reader. |
+| `bytes_mut` | `mbytes_mut_raw` | Read or modify the initialized prefix, fill the remaining capacity, or freeze the writer. |
+
+### Pass a pool slot to C and take a slice back
+
+The C++ caller writes a one-byte tag. The C encoder consumes the writer,
+appends a byte and freezes the packet. A second C function borrows the
+packet and returns an independently owned slice. C++ can release the
+packet immediately and keep reading the slice.
+
+Compile the following as `main.cc` and link it with `encode.c` below.
+
+```cpp
+#include <mbytes/ffi.h>
+import std;
+import mbytes;
+
+extern "C" mbytes_raw encode(mbytes_mut_raw writer) noexcept;
+extern "C" mbytes_raw payload(const mbytes_raw *packet) noexcept;
+
+int main() {
+    mbytes::buffer_pool pool(1, 64);
+    auto slot = pool.try_acquire();
+    if (!slot || !mbytes::write_be<std::uint8_t>(*slot, 1)) return 1;
+
+    auto packet = encode(std::move(*slot).into_raw());
+    auto body = mbytes::bytes::from_raw(payload(&packet));
+    mbytes_raw_drop(&packet);
+    if (body.size() != 1 || body.view()[0] != std::byte{42}) return 1;
+    if (pool.available() != 0) return 1;
+    body = {};
+    return pool.available() == 1 ? 0 : 1;
+}
+```
+
+In `encode.c`, the encoder must consume the writer even when the slot is full.
+The reader clones before adjusting its range so the caller retains the
+original packet.
+
+```c
+#include <mbytes/ffi.h>
+
+mbytes_raw encode(mbytes_mut_raw writer) {
+    if (writer.size == writer.capacity) {
+        mbytes_mut_raw_drop(&writer);
+        return (mbytes_raw){0};
+    }
+    writer.data[writer.size] = 42;
+    ++writer.size;
+    return mbytes_mut_raw_freeze(&writer);
+}
+
+mbytes_raw payload(const mbytes_raw *packet) {
+    if (packet->size <= 1) return (mbytes_raw){0};
+    mbytes_raw body = mbytes_raw_clone(packet);
+    ++body.data;
+    --body.size;
+    return body;
+}
+```
+
+### Token lifetime
+
+- Start with a token from `into_raw()`, a C API result or a zero-initialized
+  empty token. Use `adopt` or `from_owner` to import unrelated memory.
+  Keep `owner` opaque. A null owner is valid for static data and empty tokens.
+- Each non-null owner represents one reference. Bitwise copies share that
+  single obligation. After passing a token by value to a consuming function,
+  discard the source. C++ `from_raw` and the C drop and freeze functions clear
+  their input. Drop each remaining token exactly once, including on errors.
+- For a second immutable handle, call `mbytes_raw_clone(&token)`. Each handle
+  may narrow its own `data` and `size` to a subrange. A token narrowed to zero
+  still needs to be consumed. Restoring it releases its reference immediately.
+- Keep a mutable token exclusive. Preserve its pointer and capacity, including
+  when a sibling owns another region of the same allocation. Only publish
+  initialized bytes. `bytes_mut::from_raw` preserves spare capacity even when
+  `size == 0`. Freezing an empty writer releases its reference. The pool
+  recycles the slot once all sibling regions and slices have been released.
+- A final drop can run the original disposer on the calling thread. Transfer
+  tokens between threads only when the backing storage, release callback and
+  allocator support this. Keep any borrowed memory resource alive through the
+  last release.
+
+### Implement a language binding
+
+Use the field order and C types in the header. For example, a Rust binding
+can keep the `#[repr(C)]` tokens private and expose owning wrappers. Map
+`Clone` on the immutable wrapper to `mbytes_raw_clone` and each wrapper's
+`Drop` to the corresponding C drop function. Make the writer move-only.
+When handing a token back by value, replace it in the wrapper with an empty
+token so the destructor cannot release the transferred reference.
+
+Return an empty slice directly when the length is zero, since an empty
+token can carry a null pointer. For a writer, expose the spare capacity as
+uninitialized storage and advance `size` only after the write completes.
+Require a thread-safe backing owner before enabling cross-thread use.
+The [ownership design](design.md#preserving-ownership-across-a-c-abi)
+explains why repeated transfers reuse the same control block.

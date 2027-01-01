@@ -1,3 +1,6 @@
+module;
+#include <mbytes/ffi.h>
+
 export module mbytes:buffer;
 
 import std;
@@ -19,6 +22,12 @@ struct control_block {
 
   explicit control_block(disposer fn, std::size_t initial = 1) noexcept
       : refs(initial), dispose(fn) {}
+
+  void retain() noexcept {
+    if (refs.fetch_add(1, std::memory_order_relaxed) ==
+        std::numeric_limits<std::size_t>::max())
+      std::abort();
+  }
 };
 
 class owner_ref {
@@ -28,9 +37,8 @@ public:
   owner_ref() noexcept = default;
   explicit owner_ref(control_block *block) noexcept : block_(block) {}
   owner_ref(const owner_ref &other) noexcept : block_(other.block_) {
-    if (block_ && block_->refs.fetch_add(1, std::memory_order_relaxed) ==
-                      std::numeric_limits<std::size_t>::max())
-      std::abort();
+    if (block_)
+      block_->retain();
   }
   owner_ref(owner_ref &&other) noexcept
       : block_(std::exchange(other.block_, nullptr)) {}
@@ -43,6 +51,7 @@ public:
       block_->dispose(block_);
   }
   control_block *get() const noexcept { return block_; }
+  control_block *detach() noexcept { return std::exchange(block_, nullptr); }
 };
 
 template <class T> struct owner_block final : control_block {
@@ -121,6 +130,10 @@ public:
   }
   bytes &operator=(bytes &&other) noexcept;
 
+  using raw_type = ::mbytes_raw;
+  [[nodiscard]] raw_type into_raw() && noexcept;
+  [[nodiscard]] static bytes from_raw(raw_type &&src) noexcept;
+
   static bytes from_static(static_region input) noexcept {
     if (!input.size)
       return {};
@@ -178,6 +191,10 @@ public:
       : space_(std::exchange(other.space_, {})),
         size_(std::exchange(other.size_, 0)), owner_(std::move(other.owner_)) {}
   bytes_mut &operator=(bytes_mut &&other) noexcept;
+
+  using raw_type = ::mbytes_mut_raw;
+  [[nodiscard]] raw_type into_raw() && noexcept;
+  [[nodiscard]] static bytes_mut from_raw(raw_type &&src) noexcept;
 
   static bytes_mut allocate(std::size_t capacity);
   static bytes_mut allocate(std::size_t capacity,

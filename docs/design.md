@@ -145,6 +145,40 @@ each define their own teardown routine:
   pointers into automatic storage) carry `block_ == nullptr` and perform no
   atomic operations.
 
+### Preserving Ownership Across a C ABI
+
+If a foreign caller returns a slice through `bytes::adopt` on every trip,
+each call allocates a control block and wraps the previous release callback.
+Even adjacent slices can end up with different owners, so `try_extend` can
+no longer identify them as parts of one allocation.
+
+The [C tokens](../include/mbytes/ffi.h) carry the original control block
+pointer in an opaque `owner` field. `into_raw()` detaches the reference from
+the C++ handle and writes the current range into the token. `from_raw()`
+consumes the token and places that reference back in an `owner_ref`. Moving
+a live range between representations touches neither the payload nor the
+reference count. The C fields define the ABI independently of the C++ span
+layout.
+
+For example, a C++ parser can keep the header of a pooled packet and send
+the body to a foreign worker. The following counts assume a single slot
+with no other references.
+
+| Operation | Live references to the slot |
+| --- | --- |
+| Freeze the packet and split off its header | 2 — header and body |
+| Transfer the body with `into_raw()` | 2 — header and body token |
+| Clone the body token for a second reader | 3 — header and two tokens |
+| Drop the second reader and restore the body with `from_raw()` | 2 — header and body |
+| Extend the header with the adjacent body | 2 — extended header and body |
+| Destroy both handles | 0 — the pool can reuse the slot |
+
+The same control block can also back disjoint writable regions after
+`bytes_mut::split_off`. Each writable token transfers exclusive access to
+its own region. Only freezing the initialized prefix makes it available
+for immutable cloning. See the [C ABI guide](adapters.md#9-transfer-ownership-across-a-c-abi)
+for the handoff and cleanup rules.
+
 ### Three Backing Storage Layouts
 
 [`src/buffer.cc`](../src/buffer.cc) and [`src/buffer.cppm`](../src/buffer.cppm)

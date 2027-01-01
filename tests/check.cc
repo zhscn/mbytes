@@ -1,3 +1,5 @@
+#include <mbytes/ffi.h>
+
 import std;
 import mbytes;
 
@@ -16,6 +18,12 @@ using std::byte;
 static_assert(!std::is_copy_constructible_v<bytes_mut>);
 static_assert(std::is_nothrow_move_constructible_v<bytes_mut>);
 static_assert(std::is_nothrow_copy_constructible_v<bytes>);
+static_assert(std::is_same_v<bytes::raw_type, mbytes_raw>);
+static_assert(std::is_same_v<bytes_mut::raw_type, mbytes_mut_raw>);
+static_assert(std::is_trivially_copyable_v<mbytes_raw>);
+static_assert(std::is_trivially_copyable_v<mbytes_mut_raw>);
+static_assert(sizeof(bytes) == sizeof(mbytes_raw));
+static_assert(sizeof(bytes_mut) == sizeof(mbytes_mut_raw));
 static_assert(!std::is_constructible_v<cursor, bytes &&>);
 static_assert(!std::is_constructible_v<cursor, buffer_chain &&>);
 
@@ -90,6 +98,79 @@ void sharing() {
   CHECK(releases == 1 && empty.empty());
   auto zero = bytes::adopt({}, [&]() noexcept { ++releases; });
   CHECK(zero.empty() && releases == 2);
+}
+
+void raw_sharing() {
+  using namespace std::literals;
+  auto literal = bytes::from_static("abc"sv).into_raw();
+  CHECK(!literal.owner && literal.size == 3);
+  auto text = bytes::from_raw(mbytes_raw_clone(&literal));
+  mbytes_raw_drop(&literal);
+  CHECK(!literal.data && !literal.size && !literal.owner);
+  CHECK(std::ranges::equal(text.view(), raw("abc")));
+
+  int releases = 0;
+  auto data = bytes::adopt(raw("abcd"), [&]() noexcept { ++releases; });
+  auto head = data.split_to(1);
+  auto token = std::move(data).into_raw();
+  CHECK(!data.data() && data.empty() && token.size == 3 && token.owner);
+  auto tail = mbytes_raw_clone(&token);
+  ++tail.data;
+  --tail.size;
+  token.size = 1;
+  auto middle = bytes::from_raw(std::move(token));
+  CHECK(!token.data && !token.size && !token.owner);
+  CHECK(head.try_extend(middle));
+  CHECK(head.try_extend(bytes::from_raw(std::move(tail))));
+  CHECK(std::ranges::equal(head.view(), raw("abcd")));
+  middle = {};
+  auto empty = std::move(head).into_raw();
+  empty.size = 0;
+  CHECK(!mbytes_raw_clone(&empty).owner && !releases);
+  CHECK(bytes::from_raw(std::move(empty)).empty() && releases == 1);
+  mbytes_raw_drop(&empty);
+  CHECK(releases == 1);
+}
+
+void raw_pool() {
+  buffer_pool pool(1, 8);
+  auto slot = pool.try_acquire();
+  CHECK(slot);
+  auto base = slot->writable_tail().data();
+  auto writer = std::move(*slot).into_raw();
+  CHECK(!slot->capacity() && !writer.size && writer.capacity == 8);
+  writer.data[writer.size++] = 'a';
+  auto restored = bytes_mut::from_raw(std::move(writer));
+  CHECK(!writer.owner && !writer.data && !writer.size && !writer.capacity);
+  CHECK(restored.view().data() == base && restored.size() == 1);
+  CHECK(restored.append(raw("bcd")));
+  auto other = restored.split_off(3);
+  auto left = std::move(restored).into_raw();
+  auto right = std::move(other).into_raw();
+  CHECK(left.size == 3 && left.capacity == 3);
+  CHECK(right.size == 1 && right.capacity == 5);
+  right.data[right.size++] = 'e';
+  auto frozen = mbytes_mut_raw_freeze(&right);
+  CHECK(!right.owner && !right.data && !right.capacity && !right.size);
+  auto all = bytes::from_raw(mbytes_mut_raw_freeze(&left));
+  CHECK(all.try_extend(bytes::from_raw(mbytes_raw_clone(&frozen))));
+  CHECK(all.data() == base && std::ranges::equal(all.view(), raw("abcde")));
+  all = {};
+  CHECK(pool.available() == 0);
+  std::thread worker([token = std::exchange(frozen, {})]() mutable {
+    mbytes_raw_drop(&token);
+    CHECK(!token.owner && !token.size && !token.data);
+  });
+  worker.join();
+  CHECK(pool.available() == 1);
+
+  auto fresh = bytes_mut::from_raw(std::move(*pool.try_acquire()).into_raw());
+  CHECK(fresh.empty() && fresh.capacity() == 8 && pool.available() == 0);
+  auto unused = std::move(fresh).into_raw();
+  CHECK(!mbytes_mut_raw_freeze(&unused).owner && pool.available() == 1);
+  auto abandoned = std::move(*pool.try_acquire()).into_raw();
+  mbytes_mut_raw_drop(&abandoned);
+  CHECK(!abandoned.owner && !abandoned.capacity && pool.available() == 1);
 }
 
 void projections() {
@@ -505,6 +586,8 @@ void bounds() {
 int main() {
   static_data();
   sharing();
+  raw_sharing();
+  raw_pool();
   projections();
   leased_slab();
   adjacent();

@@ -1,3 +1,6 @@
+module;
+#include <mbytes/ffi.h>
+
 module mbytes:buffer.impl;
 
 import std;
@@ -19,6 +22,23 @@ bytes &bytes::operator=(bytes &&other) noexcept {
     owner_ = std::move(other.owner_);
   }
   return *this;
+}
+
+bytes::raw_type bytes::into_raw() && noexcept {
+  auto view = std::exchange(view_, {});
+  return {reinterpret_cast<const unsigned char *>(view.data()), view.size(),
+          owner_.detach()};
+}
+
+bytes bytes::from_raw(raw_type &&src) noexcept {
+  auto raw = std::exchange(src, {});
+  owner_ref hold(static_cast<control_block *>(raw.owner));
+  if (!raw.size)
+    return {};
+  if (!raw.data)
+    std::abort();
+  return {{reinterpret_cast<const std::byte *>(raw.data), raw.size},
+          std::move(hold)};
 }
 
 bytes bytes::copy(byte_span input) {
@@ -75,6 +95,24 @@ bytes_mut &bytes_mut::operator=(bytes_mut &&other) noexcept {
     owner_ = std::move(other.owner_);
   }
   return *this;
+}
+
+bytes_mut::raw_type bytes_mut::into_raw() && noexcept {
+  auto space = std::exchange(space_, {});
+  return {reinterpret_cast<unsigned char *>(space.data()),
+          std::exchange(size_, 0), space.size(), owner_.detach()};
+}
+
+bytes_mut bytes_mut::from_raw(raw_type &&src) noexcept {
+  auto raw = std::exchange(src, {});
+  owner_ref hold(static_cast<control_block *>(raw.owner));
+  if (raw.size > raw.capacity || (raw.capacity && (!raw.data || !raw.owner)))
+    std::abort();
+  if (!raw.capacity)
+    return {};
+  return {{reinterpret_cast<std::byte *>(raw.data), raw.capacity},
+          raw.size,
+          std::move(hold)};
 }
 
 namespace {
@@ -189,3 +227,23 @@ bytes bytes_mut::freeze() && noexcept {
   return {initialized, std::move(owner_)};
 }
 } // namespace mbytes
+
+extern "C" mbytes_raw mbytes_raw_clone(const mbytes_raw *src) noexcept {
+  if (!src->size)
+    return {};
+  if (src->owner)
+    static_cast<mbytes::control_block *>(src->owner)->retain();
+  return *src;
+}
+
+extern "C" void mbytes_raw_drop(mbytes_raw *src) noexcept {
+  (void)mbytes::bytes::from_raw(std::move(*src));
+}
+
+extern "C" void mbytes_mut_raw_drop(mbytes_mut_raw *src) noexcept {
+  (void)mbytes::bytes_mut::from_raw(std::move(*src));
+}
+
+extern "C" mbytes_raw mbytes_mut_raw_freeze(mbytes_mut_raw *src) noexcept {
+  return mbytes::bytes_mut::from_raw(std::move(*src)).freeze().into_raw();
+}

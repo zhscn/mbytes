@@ -7,6 +7,8 @@ add_library(mbytes::mbytes ALIAS mbytes)
 target_compile_features(mbytes PUBLIC cxx_std_20)
 target_link_libraries(mbytes PRIVATE Threads::Threads)
 target_sources(mbytes
+    PUBLIC FILE_SET headers TYPE HEADERS BASE_DIRS include
+        FILES include/mbytes/ffi.h
     PUBLIC FILE_SET api TYPE CXX_MODULES BASE_DIRS src
         FILES src/mbytes.cppm src/span.cppm src/protocol.cppm
               src/buffer.cppm src/chain.cppm

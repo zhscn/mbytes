@@ -1,5 +1,12 @@
+cxx_library(
+    name = "ffi_headers",
+    raw_headers = ["include/mbytes/ffi.h"],
+    public_include_directories = ["include"],
+)
+
 cxx_module(
     name = "mbytes",
+    exported_deps = [":ffi_headers"],
     srcs = [
         "src/buffer.cc",
         "src/buffer.cppm",

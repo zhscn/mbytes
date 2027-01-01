@@ -11,6 +11,9 @@ buffer chains, or a third-party transport's native descriptors.
   parsing algorithms using only the C++ standard library.
 - `import mbytes.posix;` (on UNIX platforms) re-exports `mbytes` and adds
   `fill_iov` for scatter-gather `writev` output.
+- [`<mbytes/ffi.h>`](include/mbytes/ffi.h) lets C and other foreign callers
+  keep a buffer, share immutable slices and return the original storage to C++.
+  The core library provides the C symbols.
 
 ### Further Documentation
 
@@ -136,6 +139,12 @@ Choose how storage enters `mbytes` based on who allocates and frees it:
     externally managed region with a `noexcept`, nothrow-movable `release()`
     callback. The callback runs once when the final non-empty handle drops (or
     immediately if `span` is empty or control-block allocation fails).
+- **Transferring ownership across a C ABI**:
+  - `std::move(buf).into_raw()` transfers a `bytes` or `bytes_mut` into a
+    [C token](include/mbytes/ffi.h). Use `bytes::from_raw(std::move(token))`
+    or `bytes_mut::from_raw(std::move(token))` to take it back. Each transfer
+    clears the source and keeps the existing storage and control block.
+    See [FFI ownership rules](docs/adapters.md#9-transfer-ownership-across-a-c-abi).
 - **Fixed-slot pools**:
   - `buffer_pool(slots, slot_size)` allocates its own slab, while
     `buffer_pool(std::move(slab), slot_size)` partitions a caller-supplied
