@@ -15,8 +15,9 @@ buffer chains, or a third-party transport's native descriptors.
 ### Further Documentation
 
 - [Adapting External Buffers and Transports](docs/adapters.md) — recipes for
-  projecting descriptors, streaming single-pass ranges, implementing custom
-  cursors/sinks, and retaining external leases or DMA slots.
+  projecting descriptors, streaming single-pass ranges, bridging
+  `std::streambuf`, implementing custom cursors/sinks, and retaining external
+  leases or DMA slots.
 - [Architecture and Design Notes](docs/design.md) — chunk-based cursor design,
   intrusive reference counting, PMR memory layout, allocation-free pool
   recycling, and C++20 module partitions.

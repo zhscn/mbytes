@@ -18,9 +18,10 @@ Start by deciding whether the bytes outlive the current call:
 | Single-pass chunk stream (`absl::Cord::Chunks()`, `std::views::istream`) | `from_chunks(parts[, project])` (yields move-only `byte_input`) | [Stream Single-Pass Ranges](#2-stream-single-pass-ranges) |
 | Native view with its own fragment cursor (`FragmentedView`) | Custom `forward_byte_cursor` / `sized_byte_cursor` wrapper | [Wrap a Native Fragmented View](#3-wrap-a-native-fragmented-view) |
 | Fixed output window or growable buffer queue (`folly::IOBufQueue`, `absl::CordBuffer`) | Custom `byte_sink` (with optional `prepare(minimum)`) | [Implement a Custom Sink](#4-implement-a-custom-sink-and-resume-short-writes) |
-| Move-constructible owner or cache pin (`std::vector`, `rocksdb::PinnableSlice`, `hf3fs::DownwardBytes`) | `bytes::from_owner` / `bytes_mut::from_owner` | [Retain an External Owner](#5-retain-an-external-owner-with-from_owner) |
-| Raw span with a custom release hook (driver RX ring or custom pool slot) | `bytes::adopt` / `bytes_mut::adopt` | [Adopt Callback-Managed Memory](#6-adopt-callback-managed-memory) |
-| Custom arena (`std::pmr::memory_resource`) or preallocated DMA slab | `bytes_mut::allocate(..., resource, align)` or `buffer_pool(std::move(slab), slot_size)` | [Supply Custom Backing Storage](#7-supply-custom-backing-storage-and-async-lifetimes) |
+| Standard library stream buffers (`std::streambuf`, `std::stringbuf`, `std::istream` / `std::ostream`) | `make_cursor(buf.view())`, zero-copy `std::streambuf` bridge, or staging `byte_input` / `byte_sink` | [Bridge `std::streambuf` and `iostream`](#5-bridge-stdstreambuf-and-iostream) |
+| Move-constructible owner or cache pin (`std::vector`, `rocksdb::PinnableSlice`, `hf3fs::DownwardBytes`) | `bytes::from_owner` / `bytes_mut::from_owner` | [Retain an External Owner](#6-retain-an-external-owner-with-from_owner) |
+| Raw span with a custom release hook (driver RX ring or custom pool slot) | `bytes::adopt` / `bytes_mut::adopt` | [Adopt Callback-Managed Memory](#7-adopt-callback-managed-memory) |
+| Custom arena (`std::pmr::memory_resource`) or preallocated DMA slab | `bytes_mut::allocate(..., resource, align)` or `buffer_pool(std::move(slab), slot_size)` | [Supply Custom Backing Storage](#8-supply-custom-backing-storage-and-async-lifetimes) |
 
 All code snippets below are complete C++20 programs (`import std; import mbytes;`).
 See [examples/interop/](../examples/interop/README.md) for runnable integrations
@@ -298,7 +299,232 @@ use it:
 
 ---
 
-## 5. Retain an External Owner with `from_owner`
+## 5. Bridge `std::streambuf` and `iostream`
+
+How you connect `std::streambuf` depends on which side owns the memory:
+
+- **In-memory stream buffers**: C++20 `std::stringbuf::view()` (and C++23
+  `std::spanbuf::span()`) already expose a contiguous range—pass it directly to
+  `mbytes::make_cursor(buf.view())` for zero-copy forward cursor access.
+- **Passing `mbytes` buffers to `std::istream` / `std::ostream` APIs**: Subclass
+  `std::streambuf` and point `setg` / `setp` directly at `chunk()` and
+  `writable_tail()` (or `prepare`) for zero-copy streaming.
+- **Reading or writing an arbitrary external `std::streambuf&`**: Because
+  `gptr()` and `pptr()` are `protected` (and remain null on unbuffered streams),
+  use a small inline staging buffer with `sgetc`/`in_avail`/`sgetn` and `sputn`.
+
+### Expose an `mbytes` Input or Sink as a Zero-Copy `std::streambuf`
+
+When an external parser or serializer expects `std::istream&` or `std::ostream&`
+(for example, `std::getline` or `ParseFromIstream`), a thin `std::streambuf`
+subclass maps each fragment or writable window in place without intermediate
+copies:
+
+```cpp
+import std;
+import mbytes;
+
+template <mbytes::byte_input C>
+class input_streambuf final : public std::streambuf {
+    C input_;
+    std::size_t mapped_ = 0;
+
+protected:
+    int_type underflow() override {
+        if (gptr() < egptr())
+            return traits_type::to_int_type(*gptr());
+        if (mapped_) {
+            if constexpr (mbytes::byte_cursor<C>)
+                (void)input_.advance(mapped_);
+            else
+                (void)input_.consume(mapped_);
+            mapped_ = 0;
+        }
+        auto part = input_.chunk();
+        if (part.empty())
+            return traits_type::eof();
+        mapped_ = part.size();
+        // Read-only get area: leave pbackfail() at its default so putback never
+        // mutates the underlying bytes.
+        auto* base = const_cast<char*>(reinterpret_cast<const char*>(part.data()));
+        setg(base, base, base + mapped_);
+        return traits_type::to_int_type(*gptr());
+    }
+
+public:
+    explicit input_streambuf(C input) : input_(std::move(input)) {}
+};
+
+template <mbytes::byte_sink S>
+class output_streambuf final : public std::streambuf {
+    S& sink_;
+
+    bool flush_pending() {
+        auto n = static_cast<std::size_t>(pptr() - pbase());
+        if (!n) return true;
+        if (!sink_.commit(n)) return false;
+        setp(nullptr, nullptr);
+        return true;
+    }
+
+protected:
+    int_type overflow(int_type ch) override {
+        if (!flush_pending())
+            return traits_type::eof();
+        if (traits_type::eq_int_type(ch, traits_type::eof()))
+            return traits_type::not_eof(ch);
+        auto space = mbytes::prepare(sink_, 1);
+        if (space.empty())
+            return traits_type::eof();
+        auto window = std::min<std::size_t>(space.size(),
+                                            std::numeric_limits<int>::max());
+        auto* base = reinterpret_cast<char*>(space.data());
+        setp(base, base + window);
+        *pptr() = traits_type::to_char_type(ch);
+        pbump(1);
+        return ch;
+    }
+
+    int sync() override { return flush_pending() ? 0 : -1; }
+
+public:
+    explicit output_streambuf(S& sink) : sink_(sink) {}
+    ~output_streambuf() override { (void)flush_pending(); }
+};
+
+int main() {
+    using namespace std::literals;
+    std::array parts{"hello\n"sv, "wor"sv, "ld"sv};
+    input_streambuf in_buf(mbytes::from_chunks(parts));
+    std::istream in(&in_buf);
+
+    std::string first, second;
+    if (!std::getline(in, first) || !std::getline(in, second))
+        return 1;
+
+    auto out_storage = mbytes::bytes_mut::allocate(32);
+    {
+        output_streambuf out_buf(out_storage);
+        std::ostream out(&out_buf);
+        out << first << ':' << second;
+        out.flush();
+    }
+    return mbytes::compare(mbytes::make_cursor(out_storage),
+                           mbytes::make_cursor("hello:world"sv)) == 0 ? 0 : 1;
+}
+```
+
+### Adapt an External `std::streambuf&` as `byte_input` or `byte_sink`
+
+An arbitrary `std::streambuf&` (such as `std::filebuf` or a custom stream)
+refills its buffer destructively on `underflow()` and may not support seeking,
+so its read side models move-only `byte_input` rather than `forward_byte_cursor`.
+Using a small inline staging array keeps the adapter entirely on the public
+`sgetc` / `in_avail` / `sgetn` and `sputn` interface—preserving custom
+`xsgetn`/`xsputn` overrides and working seamlessly on unbuffered streams without
+blocking past available chunks:
+
+```cpp
+import std;
+import mbytes;
+
+class streambuf_input {
+    std::streambuf* sb_;
+    std::array<char, 256> buf_{};
+    std::size_t offset_ = 0;
+    std::size_t filled_ = 0;
+
+    void fill() {
+        offset_ = 0;
+        filled_ = 0;
+        if (!sb_) return;
+        if (sb_->sgetc() == std::char_traits<char>::eof()) {
+            sb_ = nullptr;
+            return;
+        }
+        const auto avail = sb_->in_avail();
+        const auto want = avail > 1
+            ? std::min<std::size_t>(static_cast<std::size_t>(avail), buf_.size())
+            : std::size_t{1};
+        const auto got = sb_->sgetn(buf_.data(), static_cast<std::streamsize>(want));
+        if (got <= 0) {
+            sb_ = nullptr;
+            return;
+        }
+        filled_ = static_cast<std::size_t>(got);
+    }
+
+public:
+    explicit streambuf_input(std::streambuf& sb) : sb_(&sb) { fill(); }
+    streambuf_input(streambuf_input&& other) noexcept
+        : sb_(std::exchange(other.sb_, nullptr)),
+          buf_(other.buf_),
+          offset_(std::exchange(other.offset_, 0)),
+          filled_(std::exchange(other.filled_, 0)) {}
+    streambuf_input(const streambuf_input&) = delete;
+
+    mbytes::byte_span chunk() const noexcept {
+        return std::as_bytes(std::span{buf_}.subspan(offset_, filled_ - offset_));
+    }
+
+    bool consume(std::size_t n) {
+        const auto rem = filled_ - offset_;
+        if (n > rem) return false;
+        offset_ += n;
+        if (n && offset_ == filled_) fill();
+        return true;
+    }
+};
+
+class streambuf_sink {
+    std::streambuf* sb_;
+    std::array<std::byte, 256> buf_{};
+
+public:
+    explicit streambuf_sink(std::streambuf& sb) noexcept : sb_(&sb) {}
+
+    mbytes::mutable_byte_span writable_tail() noexcept { return buf_; }
+
+    bool commit(std::size_t n) {
+        if (n > buf_.size()) return false;
+        if (!n) return true;
+        auto put = sb_->sputn(reinterpret_cast<const char*>(buf_.data()),
+                              static_cast<std::streamsize>(n));
+        return put == static_cast<std::streamsize>(n);
+    }
+};
+
+static_assert(mbytes::byte_input<streambuf_input>);
+static_assert(mbytes::byte_sink<streambuf_sink>);
+
+int main() {
+    using namespace std::literals;
+    std::stringbuf wire;
+    streambuf_sink sink(wire);
+    if (!mbytes::write_be<std::uint16_t>(sink, 5))
+        return 1;
+    auto body = mbytes::make_cursor("frame"sv);
+    if (mbytes::copy_to(body, sink) != 5)
+        return 1;
+
+    streambuf_input input(wire);
+    auto received = mbytes::bytes_mut::allocate(16);
+    if (mbytes::copy_to(input, received) != 7 || !input.chunk().empty())
+        return 1;
+
+    auto reader = mbytes::make_cursor(received);
+    return (reader.read_be<std::uint16_t>() == 5 &&
+            mbytes::compare(reader, mbytes::make_cursor("frame"sv)) == 0) ? 0 : 1;
+}
+```
+
+Use `copy_to` when streaming arbitrary lengths into `streambuf_sink`; atomic
+field writers (`write_be`, `write_le`, `write_exact`) fit any single field up to
+the staging array capacity.
+
+---
+
+## 6. Retain an External Owner with `from_owner`
 
 When data lives inside an external RAII object (a `std::vector`, a database
 cache pin, or an arena-allocated message), move the owner into
@@ -355,7 +581,7 @@ Key details:
 
 ---
 
-## 6. Adopt Callback-Managed Memory
+## 7. Adopt Callback-Managed Memory
 
 When a C API, custom ring buffer, or hardware pool hands out raw memory paired
 with an explicit release step, wrap it with `bytes::adopt` (immutable) or
@@ -402,7 +628,7 @@ Callback guarantees:
 
 ---
 
-## 7. Supply Custom Backing Storage and Async Lifetimes
+## 8. Supply Custom Backing Storage and Async Lifetimes
 
 ### PMR Allocators vs. Exact-Size Slabs
 
