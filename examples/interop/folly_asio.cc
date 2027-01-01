@@ -12,7 +12,7 @@ import mbytes;
 using socket_type = asio::local::stream_protocol::socket;
 
 // Asio accepts a single const_buffer as well as collections of buffers.
-template <class Buffers> auto from_asio(Buffers &input) {
+template <class Buffers> auto from_asio(const Buffers &input) {
   auto sequence = std::ranges::subrange(asio::buffer_sequence_begin(input),
                                         asio::buffer_sequence_end(input));
   return mbytes::from_chunks(
@@ -42,13 +42,14 @@ bool send_frame(socket_type &socket, std::shared_ptr<const folly::IOBuf> owner,
     buffers[count++] = {chunk.data(), chunk.size()};
     return true;
   });
-  if (!rest.chunk().empty() || mbytes::compare(from_asio(buffers), *body) != 0)
+  auto active = std::span{buffers}.first(count);
+  if (!rest.chunk().empty() || mbytes::compare(from_asio(active), *body) != 0)
     return false;
 
   // Asio copies the descriptors. The completion handler keeps their payload
   // alive.
   asio::async_write(
-      socket, buffers,
+      socket, active,
       [keep = std::move(owner), &complete, n = *length](auto ec, auto written) {
         complete = !ec && written == n;
       });

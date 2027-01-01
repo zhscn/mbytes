@@ -1,20 +1,39 @@
 # mbytes
 
-Use `import mbytes;` to parse C++20 byte buffers in place. A parser can read
-a contiguous string, a chain of shared buffers or a transport's own fragments
-through the same cursor operations. The core uses the C++ standard library.
-On POSIX, `import mbytes.posix;` also exposes a send-side `iovec` adapter
-and re-exports the core.
+`mbytes` is a C++20 module library for working with owned and fragmented byte
+buffers without unnecessary copies. It separates **buffer lifetime** (`bytes`,
+`bytes_mut`, `buffer_pool`, `buffer_chain`) from **byte traversal and output**
+(`cursor`, `from_chunks`, `bytes_view`, `byte_sink`, `reader_ref`, `writer_ref`),
+allowing one parser or encoder to operate over contiguous spans, reference-counted
+buffer chains, or a third-party transport's native descriptors.
 
-- [Design decisions](docs/design.md) explain how ownership, cursor capabilities
-  and bounded views fit together.
-- [Adapt a third-party buffer](docs/adapters.md) covers projections, cursor
-  wrappers, short writes and externally managed memory.
-- [Build the interop examples](examples/interop/README.md) with Folly and
-  Asio, ScyllaDB and Seastar, RocksDB and Abseil, or 3FS and jemalloc.
+- `import mbytes;` provides the core ownership types, cursor/sink concepts, and
+  parsing algorithms using only the C++ standard library.
+- `import mbytes.posix;` (on UNIX platforms) re-exports `mbytes` and adds
+  `fill_iov` for scatter-gather `writev` output.
 
-Here a two-byte length crosses a fragment boundary. The last fragment also
-contains the start of the next frame.
+### Further Documentation
+
+- [Adapting External Buffers and Transports](docs/adapters.md) — recipes for
+  projecting descriptors, streaming single-pass ranges, implementing custom
+  cursors/sinks, and retaining external leases or DMA slots.
+- [Architecture and Design Notes](docs/design.md) — chunk-based cursor design,
+  intrusive reference counting, PMR memory layout, allocation-free pool
+  recycling, and C++20 module partitions.
+- [Third-Party Interop Examples](examples/interop/README.md) — standalone builds
+  integrating with Folly + Asio, ScyllaDB + Seastar, RocksDB + Abseil, and
+  3FS + jemalloc.
+
+---
+
+## Quick Start
+
+### 1. Parse a fragmented frame in place
+
+A wire protocol frame often arrives split across multiple buffers, with the
+tail of one buffer holding the start of the next frame. `from_chunks` projects
+a sequence of fragments into a cursor, `read_be` decodes integers across
+boundaries, and `take_prefix` bounds the frame body without copying:
 
 ```cpp
 import std;
@@ -22,239 +41,323 @@ import mbytes;
 
 int main() {
     using namespace std::literals;
-    std::array parts{"\0"sv, ""sv, "\003a"sv, "bcnext"sv};
-    auto input = mbytes::from_chunks(parts);
+
+    // A 2-byte big-endian length (0x0003) split across fragments, followed by
+    // the 3-byte body "abc" and the start of the next frame ("next").
+    std::array fragments{"\x00"sv, ""sv, "\x03" "a"sv, "bcnext"sv};
+    auto input = mbytes::from_chunks(fragments);
+
     auto length = mbytes::read_be<std::uint16_t>(input);
     if (!length) return 1;
+
     auto body = mbytes::take_prefix(input, *length);
     if (!body) return 1;
-    return mbytes::compare(*body, mbytes::make_cursor("abc"sv)) == 0 &&
-           mbytes::compare(input, mbytes::make_cursor("next"sv)) == 0 ? 0 : 1;
+
+    // `body` exposes only "abc" ("a" then "bc"); `input` now sits at "next".
+    bool ok = mbytes::compare(*body, mbytes::make_cursor("abc"sv)) == 0 &&
+              mbytes::compare(input, mbytes::make_cursor("next"sv)) == 0;
+    return ok ? 0 : 1;
 }
 ```
 
-## Adapt an existing buffer
+### 2. Receive into a pooled slot and share slices
 
-Use `make_cursor(data)` for a contiguous byte or character range, `bytes`,
-`bytes_mut` or `buffer_chain`. Only the committed prefix of `bytes_mut` is
-readable. A raw character array includes its terminator. Use a string view
-when the terminator lies outside the message.
-
-Use `from_chunks(parts)` for a range of contiguous fragments. It skips empty
-fragments. To adapt other descriptors, supply a projection callable on a
-const object that returns `mbytes::byte_span`. Forward ranges require a
-copyable projection. Pass a capturing lambda by `std::ref` if it outlives
-the cursor.
+`buffer_pool` carves fixed-size `bytes_mut` slots out of a single slab and
+preallocates per-slot metadata so steady-state acquisition and release perform
+zero heap allocations. Freezing converts the initialized prefix into a shared,
+immutable `bytes` handle; the slot returns to the pool automatically once the
+last non-empty slice drops:
 
 ```cpp
-auto input = mbytes::from_chunks(packets, [](const auto& packet) {
-    return mbytes::as_byte_span(packet.payload());
+import std;
+import mbytes;
+
+int main() {
+    mbytes::buffer_pool pool(4, 4096);
+
+    auto slot = pool.try_acquire();
+    if (!slot) return 1;
+
+    // Write directly into `writable_tail()` + `commit(n)`, or `append` a span.
+    constexpr std::array<std::byte, 5> frame{
+        std::byte{0}, std::byte{3},
+        std::byte{'a'}, std::byte{'b'}, std::byte{'c'},
+    };
+    if (!slot->append(frame)) return 1;
+
+    mbytes::bytes packet = std::move(*slot).freeze();
+    mbytes::bytes header = packet.split_to(2); // [0x00, 0x03], packet is now "abc"
+
+    // Both `header` and `packet` keep the underlying pool slot alive until dropped.
+    return (header.size() == 2 && packet.size() == 3) ? 0 : 1;
+}
+```
+
+See [examples/receive.cc](examples/receive.cc) for a complete PMR-backed pool
+example modeling multiple asynchronous sends sharing one received payload.
+
+---
+
+## Buffer Ownership (`bytes`, `bytes_mut`, `buffer_pool`, `buffer_chain`)
+
+| Type | Role | Ownership & Threading |
+| --- | --- | --- |
+| `bytes` | Immutable view over shared storage (`data()`, `size()`, `view()`). Supports zero-copy `slice(offset, len)`, `split_to(n)`, `remove_prefix(n)`, and `try_extend(suffix)`. | Copyable; atomic intrusive refcount (`noexcept` copy/move). Empty and static handles skip refcounting. |
+| `bytes_mut` | Fixed-capacity writable buffer separating committed bytes (`size()`, `view()`) from spare space (`capacity()`, `writable_tail()`). Models `byte_sink`. | Move-only exclusive access. Convert to `bytes` via `std::move(buf).freeze()`. |
+| `buffer_pool` | Pool of fixed-size `bytes_mut` slots backed by one slab. `try_acquire()` returns `std::optional<bytes_mut>`; `available()` queries free slots. | Copyable handle sharing the pool state; `try_acquire()` and slot recycling are thread-safe. |
+| `buffer_chain` | Discontiguous queue of non-empty `bytes` segments (first 4 descriptors stored inline). Supports `append`, `prepend`, `split_to(n)`, and `coalesce()`. | Move-only. Segment payloads remain shared via `bytes`. |
+
+### Acquiring and Importing Storage
+
+Choose how storage enters `mbytes` based on who allocates and frees it:
+
+- **Heap or `std::pmr::memory_resource`**:
+  - `bytes_mut::allocate(capacity)` or `bytes_mut::allocate(capacity, resource, alignment)`
+    allocates storage and its control block in one request (`alignment` defaults
+    to `alignof(std::max_align_t)` and must be a power of two; keep `resource`
+    alive until the last handle releases).
+  - `bytes::copy(span)` or `bytes::copy(span, resource)` copies borrowed input
+    into a fresh immutable buffer.
+- **Compile-time constants**:
+  - `bytes::from_static(range)` wraps a `consteval`-checked static byte or
+    character range without allocating or reference counting. Pass a
+    `std::string_view` literal (`"GET"sv`) rather than a raw string literal if
+    you want to exclude the trailing `'\0'`.
+- **External C++ owners and leases**:
+  - `bytes::from_owner(std::move(owner)[, project])` retains a move-constructed
+    owning container (such as `std::vector<std::byte>`) or custom lease (such as
+    a cache pin), evaluating `project(stored_owner)` after the owner reaches its
+    final address.
+  - `bytes_mut::from_owner(std::move(owner), project)` does the same for an
+    exclusively owned writable region, starting with `size() == 0`.
+- **Raw spans with release callbacks**:
+  - `bytes::adopt(span, release)` and `bytes_mut::adopt(span, release)` pair an
+    externally managed region with a `noexcept`, nothrow-movable `release()`
+    callback. The callback runs once when the final non-empty handle drops (or
+    immediately if `span` is empty or control-block allocation fails).
+- **Fixed-slot pools**:
+  - `buffer_pool(slots, slot_size)` allocates its own slab, while
+    `buffer_pool(std::move(slab), slot_size)` partitions a caller-supplied
+    `bytes_mut` whose `size()` is `0` and whose `capacity()` is a positive
+    multiple of `slot_size`. Outstanding slots keep the pool's slab alive even
+    after all `buffer_pool` handles go out of scope.
+
+> **Tip — Small long-lived headers:** Any non-empty `bytes` slice retains its
+> backing allocation or pool slot. If you keep a small header indefinitely while
+> discarding the rest of a large receive slot, copy it with `bytes::copy(hdr.view())`
+> so the slot can return to the pool promptly.
+
+### Writing, Splitting, and Coalescing
+
+1. **Populate `bytes_mut`**: Either copy and publish in one step with
+   `buf.append(span)`, or write into `buf.writable_tail()` and call
+   `buf.commit(n)` for the exact byte count initialized. Both return `false` and
+   leave `size()` unchanged if spare capacity is insufficient.
+2. **Partition writable buffers**:
+   - `buf.split_to(n)` extracts the first `n` *committed* bytes as a separate
+     `bytes_mut` (with capacity `n`), leaving the remaining committed bytes and
+     spare capacity in `buf`.
+   - `buf.split_off(offset)` splits capacity at `offset` (up to `capacity()`),
+     allowing one allocation or pool slot to be divided into disjoint writable
+     regions for concurrent receives before freezing.
+   - Discard any raw `view()` or `writable_tail()` spans before splitting,
+     moving, or freezing.
+3. **Rejoin adjacent slices**:
+   - `left.try_extend(right)` merges `right` onto `left` in O(1) when both are
+     non-empty, share the same live control block, and sit adjacent in memory
+     (`left.data() + left.size() == right.data()`). Static buffers carry no
+     control block and are never merged by `try_extend`.
+   - `chain.coalesce([resource])` returns a single `bytes` without copying if
+     every segment in the `buffer_chain` extends consecutively; otherwise it
+     allocates one contiguous buffer and copies all segments into it. The chain
+     itself keeps its original segmentation.
+
+### Error Handling and Temporary Safety
+
+- Capacity checks (`commit`, `append`, `try_acquire`, cursor `advance` /
+  `read_exact`) report exhaustion via `bool` or `std::optional` without throwing.
+- Precondition violations—out-of-range offsets in `slice`, `split_to`,
+  `split_off`, or `remove_prefix`, non-power-of-two PMR alignments, size
+  overflow, or invalid `buffer_pool` dimensions—throw `std::out_of_range` when
+  exceptions are enabled and call `std::abort()` under `-fno-exceptions`.
+- `.data()`, `.view()`, and `buffer_chain::segments()` are deleted on rvalues to
+  prevent dangling spans into temporary handles.
+
+---
+
+## Cursors, Views, and Sinks
+
+Parsers and encoders interact with buffers through lightweight C++20 concepts
+rather than concrete container types.
+
+### Creating a Cursor or Input Stream
+
+- **Contiguous ranges and `mbytes` containers**: `make_cursor(source)` borrows
+  a `bytes`, `bytes_mut` (its committed prefix), `buffer_chain`, or any borrowed
+  contiguous `byte_range` of `std::byte`, `char`, `unsigned char`, `signed char`,
+  or `char8_t` (such as `std::span` or `std::string_view`, or an lvalue
+  `std::string` / `std::vector`). Rvalue owning containers are rejected at
+  compile time.
+- **Fragmented ranges**: `from_chunks(parts[, project])` adapts a borrowed range
+  of fragments, automatically skipping empty spans. Supply an optional
+  projection `const F&` mapping each element to `mbytes::byte_span`:
+  - Over a `std::ranges::forward_range`, `from_chunks` returns a copyable
+    `forward_byte_cursor` (accepts any copy-constructible projection, including
+    capturing lambdas passed by value; use `std::ref` only when sharing mutable
+    projection state across copies).
+  - Over a single-pass `std::ranges::input_range`, `from_chunks` returns a
+    move-only `byte_input` that holds the iterator at the current fragment until
+    its final byte is consumed.
+
+```cpp
+auto input = mbytes::from_chunks(packets, [](const Packet& pkt) {
+    return mbytes::as_byte_span(pkt.payload());
 });
 ```
 
-The factories borrow lvalues and accept temporary borrowed ranges such as
-spans. Keep the source and any referenced projection alive through the
-last read. The range determines which operations are safe.
+### Reading, Framing, and Type Erasure
 
-- A forward range gives a copyable cursor. Its payloads must stay stable
-  across iterator increments and independent reads.
-- A single-pass range gives a move-only input. Its current payload may
-  expire as soon as its last byte is consumed. Use `copy_to` or pass
-  `std::move(input)` to `for_each_chunk_while` and continue from the
-  returned position. See the [streaming example](docs/adapters.md#consume-a-single-pass-range).
+All exact readers operate atomically with respect to short input: if fewer bytes
+remain than requested, they leave both the cursor position and destination
+buffer untouched. To roll back across *multiple* fields when a frame is
+incomplete, parse a copy of a `forward_byte_cursor` and commit the advanced
+position once the full frame succeeds:
 
-A custom adapter can implement the following operations directly. The cursor
-holds the position, so parsers can advance independently of the buffer owner.
+```cpp
+import std;
+import mbytes;
 
-| Concept | Contract |
-| --- | --- |
-| `byte_input` | Expose the current prefix through `chunk() const`. Implement `consume(n)` within that prefix or provide the stronger `byte_cursor` operations. |
-| `byte_cursor` | `chunk() const` returns a `byte_span` over the current contiguous prefix. An empty span means end of input. `advance(n)` consumes exactly `n` bytes across fragments, or returns false and leaves the position unchanged. |
-| `forward_byte_cursor` | The cursor is copyable. Advancing a copy leaves other positions intact. |
-| `sized_byte_cursor` | `remaining() const` returns the exact number of unread bytes as `std::size_t`. |
-| `byte_sink` | `writable_tail()` returns a `mutable_byte_span`. `commit(n)` publishes the initialized prefix and returns true, or leaves the published length unchanged and returns false. |
+// Non-template parser boundary using `reader_ref` (two pointers, no allocation).
+std::optional<std::uint16_t> parse_header(mbytes::reader_ref in) {
+    auto magic = mbytes::read_be<std::uint16_t>(in);
+    if (magic != 0xCAFE) return std::nullopt;
+    return mbytes::read_be<std::uint16_t>(in);
+}
 
-[The Folly and Asio example](examples/interop/folly_asio.cc) projects an
-`IOBuf` chain into a cursor and receives into an `IOBufQueue`.
-[The ScyllaDB example](examples/interop/scylla.cc) wraps a `FragmentedView`
-as a sized cursor. All third-party examples use an
-[independent CMake build](examples/interop/README.md).
+template <mbytes::forward_byte_cursor C>
+std::optional<mbytes::bytes_view<C>> next_frame(C& input) {
+    auto trial = input;
+    auto body_len = parse_header(mbytes::reader_ref{trial});
+    if (!body_len) return std::nullopt;
 
-## Parse a frame
+    auto body = mbytes::take_prefix(trial, *body_len);
+    if (!body) return std::nullopt; // Full body not yet buffered; `input` stays put.
 
-`read_exact(input, out)`, `read_be<T>(input)` and `read_le<T>(input)`
-work across fragments. The integer readers return an optional unsigned
-integer. On short input the position and destination stay unchanged. With
-an unsized cursor, `read_exact` checks that the requested prefix fits before
-writing. To roll back several reads together, parse a copy of a forward
-cursor and assign it back only when the whole frame is available.
+    input = trial;
+    return body;
+}
+```
 
-`take_prefix(input, n)` advances a forward cursor and returns an optional
-`bytes_view` bounded to those bytes. A short input leaves the cursor in place.
-The view is itself a sized forward cursor. `body->chunks()` and `chunks(input)`
-give C++20 ranges of nonempty spans. `remaining()` counts bytes, while the
-range distance counts fragments. `for_each_chunk_while(input, accept)` stops
-at the first rejected span and returns a cursor at that position.
-`compare(a, b)` compares two forward cursors lexicographically. Both operations
-work on copies when passed forward cursor lvalues.
+Key traversal and output operations:
 
-Use `reader_ref` at a non-template parser boundary. Construct it from a live
-forward cursor lvalue. This move-only handle stores a pointer to the cursor
-and a pointer to its operations. Reads advance the original position.
+- **Primitive & exact reads**: `read_exact(cursor, mutable_byte_span)`,
+  `read_be<T>(cursor)`, and `read_le<T>(cursor)` (for any unsigned integer `T`
+  other than `bool`) work on any `forward_byte_cursor` or `reader_ref`. Concrete
+  `mbytes::cursor` instances also provide member `.read_exact(out)`,
+  `.read_be<T>()`, and `.read_le<T>()`.
+- **Bounded subviews**: `take_prefix(cursor, n)` advances `cursor` by `n` bytes
+  and returns `std::optional<bytes_view<C>>`. `bytes_view<C>` is itself a
+  `sized_byte_cursor` and `forward_byte_cursor` clipped to `n` bytes.
+- **Chunk iteration**:
+  - `chunks(cursor)` and `view.chunks()` return a C++20 `input_range` of
+    non-empty `byte_span` fragments (iterating a private copy of `cursor`).
+  - `for_each_chunk_while(input, accept)` invokes `accept(byte_span)` on each
+    non-empty chunk while it returns `true`, consuming accepted chunks and
+    returning the cursor/input positioned at the first rejected chunk.
+  - `compare(a, b)` lexicographically compares two `forward_byte_cursor` values
+    (`std::strong_ordering`).
+- **Sinks, field writers, and streaming copies**:
+  - `write_exact(sink, byte_span)`, `write_be<T>(sink, value)`, and
+    `write_le<T>(sink, value)` reserve contiguous space via `prepare(sink, n)`
+    and publish it with `sink.commit(n)` in one step, working on any `byte_sink`
+    (including `bytes_mut` and `writer_ref`). If space is insufficient, they
+    return `false` and leave the sink's published length unchanged.
+  - `prepare(sink, minimum)` calls `sink.prepare(minimum)` if the sink supports
+    on-demand growth, or falls back to `sink.writable_tail()`, returning an
+    empty span if fewer than `minimum` contiguous bytes are available. Follow
+    manual writes with `sink.commit(n)`.
+  - `writer_ref{sink}` borrows a mutable `byte_sink` lvalue across non-template
+    encoding boundaries.
+  - `copy_to(input, sink)` streams bytes from any `byte_input` (including
+    single-pass streams and `reader_ref`) into any `byte_sink` (including
+    `bytes_mut` and `writer_ref`), stopping cleanly on end-of-input or sink
+    exhaustion and returning the total committed byte count. Keep source and
+    destination memory disjoint in `read_exact`, `write_exact`, and `copy_to`.
 
-## Write a field or copy a stream
+### Vectored POSIX Send (`mbytes.posix`)
 
-Pass `writer_ref{sink}` to a non-template encoder. It borrows a mutable
-sink lvalue and forwards writes to that sink. `prepare(sink, minimum)`
-requests contiguous space. A sink can implement `prepare(minimum)` to grow
-its storage. Otherwise the helper checks its current writable tail. An
-empty result for a positive request means the field did not fit. Call
-`commit(n)` after initializing the first `n` bytes.
+`fill_iov(cursor, std::span<iovec>)` populates as many remaining non-empty
+chunks as fit in the descriptor array without mutating the caller's cursor,
+returning `iov_batch{count, size}`. Advance the cursor by the actual byte count
+returned by `writev` and refill on partial writes or descriptor limits:
 
-`copy_to(input, sink)` requests at least one writable byte at a time and
-copies as much as each pair of spans allows. It returns the committed byte
-count and leaves any uncommitted suffix available for the next call.
-It accepts a single-pass input, a typed cursor or a `reader_ref` and
-works with both concrete sinks and `writer_ref`.
-For both `read_exact` and `copy_to`, keep the destination disjoint from the
-source.
+```cpp
+#include <sys/uio.h>
+#include <unistd.h>
 
-## Choose the ownership boundary
+import std;
+import mbytes.posix;
 
-| Type | Contract |
-| --- | --- |
-| `bytes` | Copying shares immutable data. `slice(offset, length)` keeps the selected range alive. `split_to(n)` consumes the first n bytes and returns them. |
-| `bytes_mut` | A move-only, fixed-capacity writable range. `view()` exposes the initialized prefix. `std::move(buf).freeze()` transfers that prefix to a shared immutable handle. |
-| `buffer_chain` | An ordered, move-only collection of nonempty `bytes`. The first four descriptors fit inline. |
-| `cursor` | A borrowed read position over a span, a `bytes` handle or a chain. Copies advance independently. |
-| `buffer_pool` | A thread-safe pool of fixed-size slots backed by one allocation for payloads. Copies share the pool. |
+void write_all(int fd, mbytes::cursor input) {
+    std::array<iovec, 16> iov{};
+    while (input.remaining() > 0) {
+        auto batch = mbytes::fill_iov(input, iov);
+        ssize_t n = ::writev(fd, iov.data(), static_cast<int>(batch.count));
+        if (n <= 0) break; // Handle EINTR / EAGAIN / error as needed.
+        (void)input.advance(static_cast<std::size_t>(n));
+    }
+}
+```
 
-Use `bytes::copy(span)` for borrowed input. Pass an owning contiguous container
-of one-byte elements to `bytes::from_owner(std::move(container))` to keep the
-container itself alive. The container must own a stable range and callers must
-stop writing through any other aliases. A moved vector retains its payload.
-Moving an inline container can copy its elements.
+Keep the underlying buffer owner alive for the entire duration of the write (or
+until the asynchronous completion callback fires) and treat the resulting
+`iovec` array as read-only output descriptors.
 
-For a lease, pass `std::move(lease)` and a projection to `bytes::from_owner`
-or `bytes_mut::from_owner`. The projection selects a contiguous region after
-the owner reaches its final address. The mutable form starts with zero
-committed bytes and requires exclusive access. See the [3FS
-example](examples/interop/hf3fs.cc) for a payload stored at an offset.
+---
 
-For externally managed memory, pass a span and a no-argument `noexcept`
-release callback to `bytes::adopt` or `bytes_mut::adopt`. The callback must
-be nothrow movable. It runs once on the thread that releases the last handle,
-immediately for an empty region, or during cleanup if control-block allocation
-fails. Capture everything needed to return the memory to its owner.
+## Toolchain and Build
 
-A nonempty slice retains the original storage through an intrusive strong
-reference. Each allocation or active pool slot has one control block.
-Copying and slicing share that block. Moving and freezing transfer the
-reference. An empty slice retains nothing. To keep a short header for a
-long time, consider copying it so the receiver can reuse its slot.
+### Requirements
 
-Use `bytes::from_static` for immutable data with a constant address and
-length. It accepts static arrays and string views over literals. The
-compiler checks the range at compile time. A raw character array includes
-its terminator, so use `bytes::from_static(std::string_view{"GET"})` for
-just the three letters. Static handles allocate nothing and skip reference
-counting. Keep the underlying storage immutable.
+`mbytes` compiles as C++20 modules and uses `import std;` (standardized in
+C++23, supported in C++20 mode by recent toolchains):
 
-## Receive and publish
+- **Clang 23+ with libc++** (including `libc++.modules.json`, library module
+  sources, and a matching `clang-scan-deps`), or
+- **GCC 16+ with libstdc++** (including `libstdc++.modules.json` and library
+  module sources).
 
-1. Allocate with `bytes_mut::allocate(capacity)` or acquire a pool slot.
-   Both start with size zero. A recycled slot can contain old data.
-2. Write into `writable_tail()` and call `commit(n)` only for bytes actually
-   initialized by the writer. `append(span)` copies and commits in one step.
-   Both return false and preserve the size when capacity is insufficient.
-3. Use `split_to(n)` to extract an initialized prefix. Use `split_off(offset)`
-   to partition capacity, including spare space for independent receives.
-   Each handle can write only its own range.
-4. Finish all writes before freezing a range. Discard writable spans before
-   splitting, moving or freezing. C++ cannot revoke outstanding raw pointers.
+Consumers that reference standard library names should also `import std;`. Both
+CMake and Buck2 compile the standard library module automatically for the active
+toolchain.
 
-A `buffer_pool(slots, slot_size)` requires two positive dimensions. To use
-external storage, pass `buffer_pool(std::move(slab), slot_size)` with a
-`bytes_mut` that has zero committed bytes and capacity equal to a positive
-multiple of the slot size. The pool keeps the slab until its final slot and
-pool handle have both been released.
+### Build with CMake
 
-`bytes_mut::allocate(capacity, resource, alignment)`, `bytes::copy(span, resource)`
-and `chain.coalesce(resource)` use a supplied `std::pmr::memory_resource&`
-when allocating a buffer. A single request covers the payload, padding and
-control block. Budget extra space in fixed arenas. Alignment defaults to
-`alignof(std::max_align_t)` and must be a power of two. Keep the resource
-alive until the last release. See [supplying storage](docs/adapters.md#supply-the-payload-storage)
-for how to use a full existing region as payload.
-
-`try_acquire()` returns an empty optional on exhaustion. The pool allocates
-the slot metadata once during construction. Acquisition and return reuse
-those records and take a mutex. The last reference to any part of a slot
-returns that slot to the pool. Other slots can be reused independently.
-
-For asynchronous I/O, the operation must retain the handles until the transport
-guarantees local reuse. Cancelling a waiter can leave the device active.
-Keep memory registrations, remote access permissions and completion tracking
-in the transport. The [receive example](examples/receive.cc) models two
-sends holding references to the same payload.
-
-## Send a chain
-
-Chain operations move or share descriptors. `split_to(n)` can split a segment
-at the boundary. `left.try_extend(right)` extends a nonempty slice with a
-nonempty, immediately adjacent suffix sharing its owner. The suffix stays
-valid. Static spans lack a shared allocation identity, so `try_extend`
-declines them. A failed join leaves both slices unchanged. `coalesce()` shares
-storage when every segment joins in order. Otherwise it copies the whole
-message into one allocation. The chain keeps its original boundaries.
-Prepending or removing leading segments can move the remaining descriptors.
-
-Validate lengths before slicing or splitting an owning buffer.
-Out-of-range arguments throw `std::out_of_range` in exception-enabled builds
-and abort when exceptions are disabled.
-
-`fill_iov(cursor, descriptors)` fills as many whole remaining segments as fit
-and reports both descriptor count and byte count. It leaves the caller's cursor
-unchanged. After a successful `writev`, advance by the actual number of bytes
-written, then refill for the next call. Keep the source stable and use the
-descriptors only for output.
-
-## Toolchain requirements
-
-The library uses C++20 language features and imports the standard library
-as a module. C++23 standardizes `import std;`. For the C++20 mode used here,
-choose a toolchain that also provides the module in that mode, such as
-Clang 23 with libc++ or GCC 16 with libstdc++. Install the library's module
-sources and manifest (`libc++.modules.json` or `libstdc++.modules.json`).
-Clang also needs a matching `clang-scan-deps`.
-
-Import `std` in each consumer that uses standard library names. Both build
-systems compile the standard library module for the selected configuration.
-
-## Build with CMake
-
-Use CMake 4.5 or newer and Ninja 1.11 or newer for module discovery.
+Requires **CMake 4.5+** and **Ninja 1.11+**:
 
 ```sh
-cmake -S . -B build/clang -G Ninja -DCMAKE_CXX_COMPILER=/usr/bin/clang++ -DCMAKE_CXX_FLAGS=-stdlib=libc++
-cmake -S . -B build/gcc -G Ninja -DCMAKE_CXX_COMPILER=/usr/bin/g++
+cmake -S . -B build/clang -G Ninja \
+    -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+    -DCMAKE_CXX_FLAGS=-stdlib=libc++
+cmake -S . -B build/gcc -G Ninja \
+    -DCMAKE_CXX_COMPILER=/usr/bin/g++
+
 for dir in build/clang build/gcc; do
     cmake --build "$dir"
     ctest --test-dir "$dir" --output-on-failure
 done
 ```
 
-Consumers can use `add_subdirectory(path/to/mbytes)` and link to
-`mbytes::mbytes` or `mbytes::posix`. The receive example and tests build
-only when mbytes is the top-level project. Run `./build/clang/receive` to
-see when a receive slot returns to the pool.
+To embed `mbytes` in another CMake project, call `add_subdirectory(path/to/mbytes)`
+and link against `mbytes::mbytes` or `mbytes::posix`. Tests and the standalone
+`receive` example (`./build/clang/receive`) are built only when `mbytes` is the
+top-level project.
 
-## Build with Buck2
+### Build with Buck2
 
-Install DotSlash and use the checked-in launchers. The Buckmod fork of Buck2
-provides `cxx_module` in its Prelude. This workspace uses
-`buckmod/rules_cpp_toolchain@0.2.1` as a development dependency to configure
-C++20. A consuming workspace supplies its own toolchain and configuration.
+Requires [DotSlash](https://dotslash-cli.com/) to run the checked-in `./buck2`
+and `./buckmod` launchers (using the Buckmod fork of Buck2 with `cxx_module`
+support in Prelude):
 
 ```sh
 ./buck2 mod check
@@ -263,8 +366,9 @@ C++20. A consuming workspace supplies its own toolchain and configuration.
 ./buck2 run //examples:receive -m release
 ```
 
-The default compiler is Clang with libc++. GCC uses libstdc++. Both prefixes
-default to `/usr`. Override them in the ignored `.buckconfig.local` as needed.
+Clang (`libc++`) is the default compiler; `cxx.compiler=gcc` selects GCC
+(`libstdc++`). Both toolchains default to `/usr` and can be overridden in an
+untracked `.buckconfig.local`:
 
 ```ini
 [cxx]
@@ -272,8 +376,9 @@ llvm_prefix = /opt/llvm
 gcc_prefix = /usr
 ```
 
-To consume a checkout at `vendor/mbytes`, add this entry to `deps` in the
-root project's `MODULE.bzl`.
+To depend on a local checkout (for example at `vendor/mbytes`) from another
+Buckmod workspace, register it in the root `MODULE.bzl` (the development
+toolchain dependency `buckmod/rules_cpp_toolchain` is ignored for consumers):
 
 ```python
 deps = {
@@ -281,6 +386,5 @@ deps = {
 }
 ```
 
-Run `./buck2 mod resolve` and depend on `wire//:mbytes` or `wire//:posix`
-from a module-aware target. Tests and examples belong to the standalone
-workspace.
+Run `./buck2 mod resolve` and add `wire//:mbytes` or `wire//:posix` to your
+module-aware targets.

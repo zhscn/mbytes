@@ -54,17 +54,75 @@ struct project_bytes {
   }
 };
 
+// Capturing lambdas are copy-constructible but delete copy assignment.
+// Wrap non-assignable projections so forward cursors remain std::copyable.
+template <class F>
+concept boxable = std::copy_constructible<F> && std::is_object_v<F>;
+
+template <boxable F> class copyable_box {
+  std::optional<F> value_;
+
+public:
+  constexpr copyable_box() noexcept(std::is_nothrow_default_constructible_v<F>)
+    requires std::default_initializable<F>
+      : value_(std::in_place) {}
+  constexpr explicit copyable_box(F value) noexcept(
+      std::is_nothrow_move_constructible_v<F>)
+      : value_(std::move(value)) {}
+  constexpr copyable_box(const copyable_box &) = default;
+  constexpr copyable_box(copyable_box &&) = default;
+
+  constexpr copyable_box &operator=(const copyable_box &other) noexcept(
+      std::is_nothrow_copy_constructible_v<F>) {
+    if (this != std::addressof(other)) {
+      if (other.value_)
+        value_.emplace(*other.value_);
+      else
+        value_.reset();
+    }
+    return *this;
+  }
+
+  constexpr copyable_box &operator=(copyable_box &&other) noexcept(
+      std::is_nothrow_move_constructible_v<F>) {
+    if (this != std::addressof(other)) {
+      if (other.value_)
+        value_.emplace(std::move(*other.value_));
+      else
+        value_.reset();
+    }
+    return *this;
+  }
+
+  constexpr const F &operator*() const noexcept { return *value_; }
+};
+
+template <boxable F>
+  requires std::copyable<F>
+class copyable_box<F> {
+  [[no_unique_address]] F value_;
+
+public:
+  constexpr copyable_box()
+    requires std::default_initializable<F>
+  = default;
+  constexpr explicit copyable_box(F value) noexcept(
+      std::is_nothrow_move_constructible_v<F>)
+      : value_(std::move(value)) {}
+  constexpr const F &operator*() const noexcept { return value_; }
+};
+
 // Materialize the span before incrementing. Some iterators keep their current
 // descriptor inside the iterator itself.
 template <class I, class S, class F> class chunk_cursor {
   I next_;
   S end_;
-  [[no_unique_address]] F project_;
+  [[no_unique_address]] copyable_box<F> project_;
   byte_span part_;
 
   byte_span next_chunk(I &it) const {
     while (it != end_) {
-      byte_span part = std::invoke(project_, *it);
+      byte_span part = std::invoke(*project_, *it);
       ++it;
       if (!part.empty())
         return part;
@@ -156,8 +214,8 @@ concept integer = std::unsigned_integral<T> && !std::same_as<T, bool>;
 // Forward ranges provide stable payloads across copies and increments.
 // Single-pass ranges only have to keep the current payload stable.
 export template <std::ranges::input_range R, class F = project_bytes>
-  requires std::ranges::borrowed_range<R> &&
-           (std::ranges::forward_range<R> ? std::copyable<F>
+  requires std::ranges::borrowed_range<R> && std::is_object_v<F> &&
+           (std::ranges::forward_range<R> ? std::copy_constructible<F>
                                           : std::move_constructible<F>) &&
            std::same_as<std::invoke_result_t<const F &,
                                              std::ranges::range_reference_t<R>>,
@@ -404,5 +462,36 @@ export template <integer T, class C>
   requires(forward_byte_cursor<C> || std::same_as<C, reader_ref>)
 [[nodiscard]] std::optional<T> read_le(C &input) {
   return mbytes::read_integer<T, true>(input);
+}
+
+export template <byte_sink S>
+[[nodiscard]] bool write_exact(S &output, byte_span in) {
+  if (in.empty())
+    return true;
+  auto dst = mbytes::prepare(output, in.size());
+  if (dst.empty())
+    return false;
+  std::memcpy(dst.data(), in.data(), in.size());
+  return output.commit(in.size());
+}
+
+template <integer T, bool Little, byte_sink S>
+bool write_integer(S &output, T value) {
+  std::array<std::byte, sizeof(T)> buf;
+  for (std::size_t i = 0; i < buf.size(); ++i) {
+    auto shift = 8 * (Little ? i : buf.size() - i - 1);
+    buf[i] = static_cast<std::byte>((value >> shift) & 0xffu);
+  }
+  return mbytes::write_exact(output, buf);
+}
+
+export template <integer T, byte_sink S>
+[[nodiscard]] bool write_be(S &output, T value) {
+  return mbytes::write_integer<T, false>(output, value);
+}
+
+export template <integer T, byte_sink S>
+[[nodiscard]] bool write_le(S &output, T value) {
+  return mbytes::write_integer<T, true>(output, value);
 }
 } // namespace mbytes

@@ -23,6 +23,14 @@ void cursor_lookup() {
   auto rest = for_each_chunk_while(mbytes::from_chunks(stream),
                                    [](auto part) { return part.size() == 5; });
   CHECK(rest.chunk().empty());
+
+  auto out = mbytes::bytes_mut::allocate(5);
+  CHECK(write_be<std::uint16_t>(out, 0x6162));
+  mbytes::writer_ref writer(out);
+  CHECK(write_le<std::uint16_t>(writer, 0x6463));
+  CHECK(write_exact(writer, mbytes::as_byte_span(std::string_view{"e"})));
+  CHECK(compare(make_cursor(out),
+                mbytes::make_cursor(std::string_view{"abcde"})) == 0);
 }
 
 using namespace mbytes;
@@ -48,6 +56,14 @@ static_assert(byte_sink<bytes_mut> && !byte_sink<bytes>);
 static_assert(byte_sink<writer_ref> && !std::copy_constructible<writer_ref>);
 static_assert(!std::constructible_from<writer_ref, bytes_mut &&> &&
               !std::constructible_from<writer_ref, const bytes_mut &>);
+static_assert(sizeof(decltype(from_chunks(std::span<const byte_span>{}))) ==
+              2 * sizeof(std::span<const byte_span>::iterator) +
+                  sizeof(byte_span));
+
+template <class T>
+concept can_write_be = requires(bytes_mut &out, T v) { write_be(out, v); };
+static_assert(can_write_be<std::uint16_t> && !can_write_be<int> &&
+              !can_write_be<bool>);
 
 void splits() {
   auto data = as_byte_span("abcdefghij"sv);
@@ -144,6 +160,27 @@ void projection() {
   CHECK(std::ranges::distance(chunks(end)) == 0);
   CHECK(compare(make_cursor("a"sv), make_cursor("aa"sv)) < 0);
   CHECK(compare(make_cursor("\xff"sv), make_cursor("\x7f"sv)) > 0);
+
+  // Capturing lambdas delete copy assignment; from_chunks still yields a
+  // copyable forward cursor when passed by value.
+  auto make_trimmed = [](std::size_t skip) {
+    return [skip](const fragment &f) -> byte_span {
+      return f.payload.size() > skip ? as_byte_span(f.payload).subspan(skip)
+                                     : byte_span{};
+    };
+  };
+  std::array<fragment, 3> prefixed{{{"_ab"sv}, {"_"sv}, {"__cd"sv}}};
+  auto skip1 = from_chunks(prefixed, make_trimmed(1));
+  auto skip2 = from_chunks(prefixed, make_trimmed(2));
+  static_assert(forward_byte_cursor<decltype(skip1)>);
+  CHECK(compare(skip1, make_cursor("ab_cd"sv)) == 0);
+  CHECK(compare(skip2, make_cursor("bcd"sv)) == 0);
+  auto trial = skip1;
+  CHECK(trial.advance(2));
+  skip2 = trial;
+  CHECK(compare(skip2, make_cursor("_cd"sv)) == 0);
+  skip2 = std::move(skip1);
+  CHECK(compare(skip2, make_cursor("ab_cd"sv)) == 0);
 }
 
 void sinks() {
@@ -232,6 +269,38 @@ void reserve_field() {
   auto input = make_cursor("ok"sv);
   CHECK(copy_to(input, writer) == 2 && out.used == 4);
   CHECK(std::ranges::equal(out.data, as_byte_span("\0\2ok"sv)));
+  CHECK(write_be<std::uint16_t>(writer, 3));
+  CHECK(write_exact(writer, as_byte_span("end"sv)));
+  CHECK(out.used == 9 &&
+        std::ranges::equal(out.data, as_byte_span("\0\2ok\0\3end"sv)));
+}
+
+void encoding() {
+  bytes_mut empty;
+  CHECK(write_exact(empty, {}) && !write_be<std::uint8_t>(empty, 1));
+
+  auto buf = bytes_mut::allocate(16);
+  CHECK(write_be<std::uint8_t>(buf, 0xfe));
+  CHECK(write_be<std::uint16_t>(buf, 0x0102));
+  CHECK(write_le(buf, std::uint32_t{0x07060504u}));
+  CHECK(write_be<std::uint64_t>(buf, 0x80090a0b0c0d0e0fULL));
+  CHECK(buf.size() == 15);
+  CHECK(!write_le<std::uint16_t>(buf, 0x1122) && buf.size() == 15);
+  CHECK(!write_exact(buf, as_byte_span("xy"sv)) && buf.size() == 15);
+  CHECK(write_exact(buf, as_byte_span("z"sv)) && buf.size() == 16);
+  CHECK(write_exact(buf, {}));
+
+  // Verify wire byte order across 1-byte fragments.
+  std::vector<byte_span> single_bytes;
+  for (std::size_t i = 0; i < buf.size(); ++i)
+    single_bytes.push_back(buf.view().subspan(i, 1));
+  auto in = from_chunks(single_bytes);
+  CHECK(read_be<std::uint8_t>(in) == 0xfe);
+  CHECK(read_be<std::uint16_t>(in) == 0x0102);
+  CHECK(read_le<std::uint32_t>(in) == 0x07060504u);
+  CHECK(read_be<std::uint64_t>(in) == 0x80090a0b0c0d0e0fULL);
+  std::array<byte, 1> tail{};
+  CHECK(read_exact(in, tail) && tail[0] == byte{'z'} && in.chunk().empty());
 }
 } // namespace
 
@@ -242,4 +311,5 @@ int main() {
   sinks();
   stream_input();
   reserve_field();
+  encoding();
 }
