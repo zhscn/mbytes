@@ -146,6 +146,33 @@ int main() {
   CHECK(many.commit(1) && many.segment_count() == 5 && calls == before);
   CHECK(many.segments()[4].data() == many.segments()[0].data() + 1);
 
+  buffer_chain prefix;
+  prefix.append(literal);
+  prefix.append(literal);
+  buffer_chain dst;
+  dst.append(literal);
+  dst.append(literal);
+  before = calls;
+  dst.prepend(prefix);
+  CHECK(dst.segment_count() == 4 && calls == before);
+#ifdef __cpp_exceptions
+  fail_next = true;
+  try {
+    dst.prepend(std::move(prefix));
+    CHECK(false);
+  } catch (const std::bad_alloc &) {
+    CHECK(dst.segment_count() == 4 && dst.size() == 12);
+    CHECK(prefix.segment_count() == 2 && prefix.size() == 6);
+  }
+#endif
+  dst.prepend(std::move(prefix));
+  CHECK(prefix.empty() && dst.segment_count() == 6);
+  auto reserved = prefix.prepare(1).data();
+  before = calls;
+  prefix.append(std::move(dst));
+  CHECK(dst.empty() && prefix.segment_count() == 6 && calls == before);
+  CHECK(prefix.prepare(1).data() == reserved);
+
 #ifdef __cpp_exceptions
   auto spare = many.writable_tail();
   fail_next = true;

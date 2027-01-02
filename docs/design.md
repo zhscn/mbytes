@@ -283,6 +283,20 @@ the destination of that copy alone.
   storage in the returned prefix chain *before* moving whole segments or
   splitting the boundary segment in the source chain.
 
+### Moving or sharing a sequence of segments
+
+Inserting a chain reserves room for all incoming descriptors in one step.
+Prepending shifts the old descriptors once and fills the gap in source order.
+If the length check or allocation fails, both chains retain their original
+segments. Moving a heap-backed sequence into an empty destination can transfer
+the descriptor vector directly.
+
+An lvalue source keeps its descriptors and shares their immutable ranges.
+A non-empty rvalue source transfers the descriptors and releases its unused
+write window. This lets the destination reuse its own write block for a
+trailer and prevents the emptied source from pinning the transferred data.
+Each chain keeps its selected resource for future allocations.
+
 ### Why `try_extend` Checks Control-Block Identity
 
 `left.try_extend(right)` and `chain.coalesce()` merge adjacent slices without

@@ -165,6 +165,35 @@ inline. Additional descriptors use a standard vector.
   chain, including calling `prepare` again. To retain a segment independently,
   copy its `bytes` handle.
 
+### Joining chains
+
+`append` and `prepend` accept a single `bytes` or an entire `buffer_chain`.
+Both operations preserve segment order and share the original payloads.
+Pass an lvalue to keep the source or move a chain to transfer its segments.
+
+```cpp
+import std;
+import mbytes;
+
+int main() {
+    using namespace std::literals;
+    mbytes::buffer_chain header, body, frame;
+    if (!mbytes::write_be<std::uint16_t>(header, 3)) return 1;
+    body.append(mbytes::bytes::from_static("ab"sv));
+    body.append(mbytes::bytes::from_static("c"sv));
+
+    frame.append(std::move(body));
+    frame.prepend(header);
+    return body.empty() && header.size() == 2 && frame.size() == 5 ? 0 : 1;
+}
+```
+
+The destination keeps its write block and allocation policy. Moving a
+non-empty source leaves it empty and ready for new writes. Keep any resources
+backing the transferred segments alive until their final release.
+Appending or prepending a chain to itself duplicates its committed sequence
+once. A self-move leaves it unchanged.
+
 ### Writing, Splitting, and Coalescing
 
 1. **Populate `bytes_mut`**: Either copy and publish in one step with

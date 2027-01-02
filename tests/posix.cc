@@ -13,11 +13,14 @@ void check(bool ok) {
 }
 } // namespace
 int main() {
-  mbytes::buffer_chain chain;
+  mbytes::buffer_chain chain, prefix, trailer;
   using namespace std::literals;
-  check(mbytes::write_exact(chain, mbytes::as_byte_span("head"sv)));
+  check(mbytes::write_exact(prefix, mbytes::as_byte_span("head"sv)));
   chain.append(mbytes::bytes::from_static("body"sv));
-  check(mbytes::write_exact(chain, mbytes::as_byte_span("tail"sv)));
+  check(mbytes::write_exact(trailer, mbytes::as_byte_span("tail"sv)));
+  chain.prepend(prefix);
+  chain.append(std::move(trailer));
+  check(chain.segments().front().data() == prefix.segments().front().data());
 
   mbytes::cursor input(chain);
   std::array<iovec, 2> vec{};

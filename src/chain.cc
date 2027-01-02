@@ -105,17 +105,54 @@ bytes *buffer_chain::grow(std::size_t n) {
   return heap_.data();
 }
 
-void buffer_chain::insert(bytes part, bool front) {
-  if (part.empty())
-    return;
-  if (part.size() > std::numeric_limits<std::size_t>::max() - size_)
+// Each descriptor represents at least one byte. Checking the total length
+// also bounds the descriptor count. All moves after grow() are nonthrowing.
+bytes *buffer_chain::make_gap(std::size_t count, std::size_t size, bool front) {
+  if (size > std::numeric_limits<std::size_t>::max() - size_)
     invalid_buffer_range();
-  auto *p = grow(count_ + 1);
+  auto *p = grow(count_ + count);
   if (front)
-    std::move_backward(p, p + count_, p + count_ + 1);
-  size_ += part.size();
-  p[front ? 0 : count_] = std::move(part);
-  ++count_;
+    std::move_backward(p, p + count_, p + count_ + count);
+  auto *gap = front ? p : p + count_;
+  size_ += size;
+  count_ += count;
+  return gap;
+}
+
+void buffer_chain::insert(bytes part, bool front) {
+  if (!part.empty())
+    *make_gap(1, part.size(), front) = std::move(part);
+}
+
+void buffer_chain::insert(const buffer_chain &parts, bool front) {
+  if (parts.empty())
+    return;
+  // Both self-insertions repeat the original sequence. Locate its first
+  // descriptor after growth, since promotion can change its address.
+  auto count = parts.count_;
+  auto *gap = make_gap(count, parts.size_, front && this != &parts);
+  std::copy_n(parts.segments().data(), count, gap);
+}
+
+void buffer_chain::insert(buffer_chain &&parts, bool front) {
+  if (this == &parts || parts.empty())
+    return;
+  if (empty() && !parts.heap_.empty()) {
+    heap_ = std::move(parts.heap_);
+    count_ = parts.count_;
+    size_ = parts.size_;
+  } else {
+    auto *gap = make_gap(parts.count_, parts.size_, front);
+    auto *src = parts.heap_.empty() ? parts.local_.data() : parts.heap_.data();
+    std::move(src, src + parts.count_, gap);
+  }
+  // The destination keeps its write block even when it takes the vector.
+  // Release the source's spare suffix so it cannot pin transferred payloads.
+  parts.heap_.clear();
+  parts.count_ = parts.size_ = 0;
+  parts.tail_ = {};
+  parts.tail_owner_ = {};
+  parts.next_capacity_ = initial_capacity;
 }
 
 buffer_chain buffer_chain::split_to(std::size_t n) {

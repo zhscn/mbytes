@@ -309,6 +309,53 @@ void chains() {
   }
 }
 
+void chain_insertion() {
+  auto data = bytes::copy(raw("0123456789abcdef"));
+  auto pieces = [&](std::size_t offset, std::size_t n) {
+    buffer_chain result;
+    for (std::size_t i = 0; i < n; ++i)
+      result.append(data.slice(offset + i, 1));
+    return result;
+  };
+  for (std::size_t n = 0; n <= 7; ++n) {
+    for (std::size_t m = 0; m <= 7; ++m) {
+      for (bool front : {false, true}) {
+        for (bool move : {false, true}) {
+          auto dst = pieces(front ? m : 0, n);
+          auto src = pieces(front ? 0 : n, m);
+          if (front) {
+            if (move)
+              dst.prepend(std::move(src));
+            else
+              dst.prepend(std::as_const(src));
+          } else {
+            if (move)
+              dst.append(std::move(src));
+            else
+              dst.append(src);
+          }
+          CHECK(src.size() == (move ? 0 : m));
+          CHECK(src.segment_count() == src.size());
+          CHECK(dst.segment_count() == n + m && dst.size() == n + m);
+          for (std::size_t i = 0; i < n + m; ++i)
+            CHECK(dst.segments()[i].data() == data.data() + i);
+          auto joined = dst.coalesce();
+          CHECK(!joined.size() || joined.data() == data.data());
+          CHECK(write_exact(src, raw("!")) && src.size() == (move ? 1 : m + 1));
+        }
+      }
+    }
+  }
+
+  auto repeated = pieces(0, 3);
+  repeated.append(repeated);
+  repeated.prepend(repeated);
+  repeated.prepend({});
+  repeated.append(std::move(repeated));
+  repeated.prepend(std::move(repeated));
+  CHECK(compare(make_cursor(repeated), make_cursor(raw("012012012012"))) == 0);
+}
+
 void chain_writes() {
   buffer_chain out;
   CHECK(out.writable_tail().empty() && out.prepare(0).empty());
@@ -400,6 +447,32 @@ struct tracking_resource : std::pmr::memory_resource {
     return this == &r;
   }
 };
+
+void chain_insertion_storage() {
+  tracking_resource dst_resource, src_resource;
+  buffer_chain dst(dst_resource), src(src_resource);
+  CHECK(write_exact(dst, raw("head")));
+  CHECK(write_exact(src, raw("body")));
+  auto body = src.segments()[0].data();
+  auto next = dst.writable_tail().data();
+  dst.append(std::move(src));
+  CHECK(src.empty() && src.writable_tail().empty());
+  CHECK(write_exact(dst, raw("tail")));
+  CHECK(dst.segments()[1].data() == body && dst.segments()[2].data() == next);
+  auto cut = dst.split_to(8);
+  cut = {};
+  CHECK(!src_resource.live && dst_resource.live);
+
+  CHECK(write_exact(src, raw("new")));
+  CHECK(src.segments()[0].data() == src_resource.live);
+  dst.prepend(src);
+  CHECK(write_exact(src, raw("er")));
+  CHECK(write_exact(dst, raw("!")));
+  CHECK(compare(make_cursor(src), make_cursor(raw("newer"))) == 0);
+  CHECK(compare(make_cursor(dst), make_cursor(raw("newtail!"))) == 0);
+  CHECK(dst.segment_count() == 2 &&
+        dst.segments()[0].data() == src_resource.live);
+}
 
 void resources() {
   tracking_resource resource;
@@ -586,6 +659,8 @@ int main() {
   resources();
   split_writes();
   chains();
+  chain_insertion();
+  chain_insertion_storage();
   chain_writes();
   chain_growth();
   parsing();

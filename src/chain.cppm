@@ -25,7 +25,10 @@ export class buffer_chain {
     return count_ < (heap_.empty() ? inline_count : heap_.size());
   }
   bytes *grow(std::size_t n);
+  bytes *make_gap(std::size_t count, std::size_t size, bool front);
   void insert(bytes part, bool front);
+  void insert(const buffer_chain &parts, bool front);
+  void insert(buffer_chain &&parts, bool front);
   bytes coalesce_impl(std::pmr::memory_resource *resource) const;
 
 public:
@@ -51,6 +54,19 @@ public:
 
   void append(bytes part) { insert(std::move(part), false); }
   void prepend(bytes part) { insert(std::move(part), true); }
+
+  // Deduce the chain argument so append({}) still selects an empty bytes.
+  template <class C>
+    requires std::same_as<std::remove_cvref_t<C>, buffer_chain>
+  void append(C &&parts) {
+    insert(std::forward<C>(parts), false);
+  }
+  template <class C>
+    requires std::same_as<std::remove_cvref_t<C>, buffer_chain>
+  void prepend(C &&parts) {
+    insert(std::forward<C>(parts), true);
+  }
+
   [[nodiscard]] buffer_chain split_to(std::size_t n);
   [[nodiscard]] bytes coalesce() const { return coalesce_impl(resource_); }
   [[nodiscard]] bytes coalesce(std::pmr::memory_resource &resource) const {
