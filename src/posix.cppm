@@ -1,5 +1,4 @@
 module;
-#include <limits.h>
 #include <sys/uio.h>
 
 export module mbytes.posix;
@@ -29,22 +28,5 @@ fill_iov(C input, std::span<iovec> out) noexcept(noexcept(input.chunk()) &&
       (void)input.advance(part.size());
   }
   return result;
-}
-
-// Project the chain's writable windows directly into the caller's array.
-export [[nodiscard]] inline iov_batch
-prepare_iov(buffer_chain &chain, std::span<iovec> out,
-            std::size_t maximum = SSIZE_MAX) {
-#ifdef IOV_MAX
-  out = out.first(std::min<std::size_t>(out.size(), IOV_MAX));
-#endif
-  iov_batch batch{};
-  batch.count =
-      chain.prepare_many(out.size(), std::min<std::size_t>(maximum, SSIZE_MAX),
-                         [&](std::size_t i, mutable_byte_span space) noexcept {
-                           out[i] = {space.data(), space.size()};
-                           batch.size += space.size();
-                         });
-  return batch;
 }
 } // namespace mbytes

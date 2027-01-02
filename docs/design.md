@@ -1,21 +1,47 @@
 # Architecture and Design Notes
 
-Network and storage stacks routinely deal with fragmented wire data and
-incompatible buffer abstractions: a two-byte frame length may arrive split
-across two packets, the tail of one packet may hold the start of the next
-message, and the backing memory may belong to a heap allocation, a receive ring,
-a database block cache pin, or a third-party `IOBuf` / `Cord`.
+## Byte access and storage
 
-`mbytes` avoids forcing parsers to depend on a specific container or copy
-fragments into contiguous scratch buffers by separating three concerns:
+A two-byte frame length can straddle two packets. If a parser accepts
+only a contiguous span, each caller has to assemble the field before
+parsing it. With a common cursor interface, `read_be` handles both the
+contiguous and split cases while the transport keeps its original buffers.
 
-1. **Storage lifetime** (`bytes`, `bytes_mut`, `buffer_chain`) —
-   who owns a memory region and when it may be freed or recycled.
-2. **Read traversal and framing** (`byte_input`, `byte_cursor`, `bytes_view`,
-   `reader_ref`) — where a reader stands in a byte stream and how far it is
-   allowed to advance.
-3. **Output reservation and publication** (`byte_sink`, `prepare`, `writer_ref`)
-   — separating uninitialized spare capacity from committed payload bytes.
+**Codecs depend on access guarantees.** Choose the simplest
+[concept](adapters.md#protocol-concepts-and-semantic-contracts) that
+supports the operation. A streaming copy can consume a `byte_input` one
+chunk at a time. A parser can try decoding a frame on a copy of a
+`forward_byte_cursor` and update the original position only on success.
+An encoder uses a `byte_sink` to obtain writable space and publish the
+bytes it initialized.
+
+**Storage implementations own the memory policy.** The built-in
+`bytes`, `bytes_mut`, and `buffer_chain` provide shared slices, exclusive
+writable storage, and a growable sequence of segments. A transport can
+implement the same access contracts over its own buffers and keep control
+of allocation, reuse, and the lifetime of outstanding I/O.
+
+### Where an operation belongs
+
+An operation belongs in the generic algorithms when its behavior can be
+specified using the access contracts alone. For example, `copy_to` can
+copy from any `byte_input` into any `byte_sink` and advance the input by
+the number of bytes the sink accepted. Attaching an existing payload
+requires an ownership decision. An encoder that knows its destination
+is a `buffer_chain` can call `append(bytes)` to share the payload.
+
+The same distinction guides optimization. Every cursor exposes a
+contiguous chunk, so `read_exact` can use a single copy when the field
+fits. The `buffer_chain` implementation knows when it can extend its last
+segment or reuse descriptor slots after a split. The transport decides
+how to batch I/O and when to recycle a receive buffer.
+
+The [Folly and Asio example](../examples/interop/folly_asio.cc) keeps
+these responsibilities separate. `from_chunks` exposes a Folly `IOBuf`
+chain to the parser. The Asio completion handler holds the owner until
+the send finishes. On receive, a sink adapter maps `prepare` and `commit`
+to `IOBufQueue::preallocate` and `IOBufQueue::postallocate`, so Asio
+writes directly into the queue.
 
 ---
 
@@ -75,54 +101,23 @@ their source cannot cheaply provide:
   already verified that `n` bytes exist, `bytes_view<C>` satisfies
   `sized_byte_cursor` (`remaining() == left_`) even when `C` itself is unsized.
 
-### Atomic Exact Reads Without Full-Stream Scans
+### Exact reads across chunks
 
-`read_exact(input, out)` guarantees that short input leaves both `input` and
-`out` unmodified:
+A short read must leave both the cursor and the destination unchanged.
+When the requested bytes fit in the current chunk, `read_exact` copies
+them directly and advances the cursor once. For a field spanning chunks,
+it checks availability with `can_advance` before calling `read_at_most`.
 
-- If `C` satisfies `sized_byte_cursor`, it checks `out.size() <= input.remaining()`
-  in O(1).
-- If `C` is unsized and `out.size() <= input.chunk().size()`, the entire read
-  is satisfied immediately from the current span with no probing.
-- Only when an unsized read crosses a fragment boundary does `read_exact` copy
-  `input` into a temporary `probe` and test `probe.advance(out.size())`. This
-  visits at most the fragments needed for `out.size()` rather than scanning to
-  the end of a potentially long chain.
+A sized cursor reports the total number of remaining bytes in constant
+time. For an unsized forward cursor, `can_advance` checks the current
+chunk first. If the chunk is too short, it advances a copy of the cursor
+only as far as the requested prefix.
 
-### Integer fields
-
-When an integer fits in the current chunk, the decoder copies its fixed
-width directly into a local integer and advances the cursor. This also
-works at unaligned addresses. A field crossing a chunk boundary goes
-through `read_exact` to preserve the short-input guarantee. A `reader_ref`
-uses a single dispatch to the underlying exact reader. The encoder reserves
-the entire field and commits it once. On little- and big-endian targets,
-the wire order determines at compile time whether the bytes need reversing.
-
-### Scanning across chunk boundaries
-
-`read_at_most`, `skip_at_most` and `skip_while` consume only the current
-chunk at each step. They work on a single-pass source even when the next
-read overwrites the current chunk. A borrowed result needs stable storage
-and independent positions, so `take_while` and `take_until` scan a copy of
-a forward cursor. After a failed delimiter match, the next search starts
-one byte after the candidate's start. This finds overlapping matches such
-as `aab` in `aaab`. The caller advances only after the full delimiter is
-available. The returned view ends before the delimiter.
-
-`counting_input` owns its position and records each successful advance or
-consume. Copies include the current count, so a parser can discard a trial
-position and its count together. Keep the total within `std::size_t`.
-
-### Retaining the visible payload
-
-The native cursor borrows a span of descriptors starting at the current
-segment. Its unread chunk is a suffix of that segment. Subtracting the
-suffix length from the segment length gives the offset for a shared slice.
-Both `bytes_view` and `counting_input` pass the requested length through
-to the underlying cursor. This keeps a retained frame within its bounds
-when the final segment also contains the next frame. Inputs that supply
-only borrowed spans use a copy. See the [adapter contracts](adapters.md#preserving-ownership-through-adapters).
+Integer readers use `read_exact` to copy into a local integer, so the
+input can start at an unaligned address. Integer writers pass the encoded
+value to `write_exact` for a single commit. On little- and big-endian
+hosts, the compiler determines whether to reverse the bytes from the
+host and wire byte orders.
 
 ### Two-Pointer Type Erasure (`reader_ref` and `writer_ref`)
 
@@ -136,9 +131,6 @@ allocation or virtual base classes:
   concrete type.
 - `reader_ref::read_exact` dispatches through `ops_->read` once and runs the
   chunk-copy loop directly on the concrete `forward_byte_cursor`.
-- `peek_exact` and `can_advance` inspect the underlying cursor through the
-  same table. `writer_ref` dispatches `write_bytes` to the concrete sink so
-  the encoder can pass through an existing payload across this boundary.
 - Both handles are move-only and borrow an lvalue. Because `reader_ref` aliases
   one caller-owned cursor instance, it cannot synthesize independent cursor
   copies—operations like `take_prefix` remain on typed `forward_byte_cursor`
@@ -285,10 +277,8 @@ Wire order  [ A:header ] [ B:payload ] [ A:trailer ]
 
 `prepare(minimum)` reserves both a contiguous window and any descriptor
 needed to publish it. It first tries the current block. New blocks start
-at `buffer_growth::initial` (512 bytes by default) and double up to
-`buffer_growth::limit` (128 KiB by default). The limit bounds speculative
-growth. A larger contiguous request gets at least its requested size.
-Streaming copies use
+at 512 bytes and normally double up to 128 KiB. A larger contiguous
+request gets at least its requested size. Streaming copies use
 `prepare(1)` to fill the remaining space before growing. Existing payloads
 stay at their original addresses.
 
@@ -308,8 +298,7 @@ the block fills, so a split can transfer the last owner of a full block.
 A partial `split_to(n)` keeps the writable suffix in the source. Taking all
 non-empty content moves the entire chain, including its write window.
 Splitting off zero bytes leaves the source unchanged. Both results use the
-same growth policy and memory resource for future payload allocations.
-The descriptor vector
+same memory resource for future payload allocations. The descriptor vector
 uses its own standard allocator. An explicit `coalesce(resource)` selects
 the destination of that copy alone.
 
@@ -348,39 +337,7 @@ An lvalue source keeps its descriptors and shares their immutable ranges.
 A non-empty rvalue source transfers the descriptors and releases its unused
 write window. This lets the destination reuse its own write block for a
 trailer and prevents the emptied source from pinning the transferred data.
-Each chain keeps its selected growth policy and resource for future allocations.
-
-### Packing for a descriptor budget
-
-`pack(limit)` scans in wire order and groups as many consecutive whole
-segments as fit in the byte limit. A group of two or more uses the same
-adjacency check as `coalesce` and allocates a copy only if needed. The chain
-stages the new descriptors before replacing the original sequence, so
-allocation failure leaves the old segments and writable suffix available.
-This trades copying small fields for fewer descriptors in the next send.
-
-### Receiving into disjoint windows
-
-`buffer_chain::prepare_many` starts with the same tail used by contiguous
-writes. If the request spans more blocks, the chain creates a queue of
-exclusive writable blocks on demand. It reserves every required segment
-descriptor before exposing the windows. The first window may extend the
-last committed segment. Each later window needs its own descriptor.
-
-A nonzero pending byte count temporarily disables the inline path for
-contiguous writes. `commit(n)` checks the total count before publishing
-any bytes, then uses the ordinary segment publication logic for each
-window in sequence. Each full window promotes the next queued block to
-the tail. A partial window keeps its unused suffix writable. Completion
-requires no allocation. Moving a chain transfers its pending reservation.
-A full nonempty `split_to` transfers the unused blocks along with the
-write window, while a partial split leaves them in the source.
-
-The overload `prepare_many(slots, maximum, emit)` calls a nonthrowing
-`emit(index, window)` once per window. The callback must only project
-descriptors and leave the chain unchanged. `mbytes.posix` uses this to
-fill the caller's `iovec` array directly. The adapter applies platform limits
-and reports the batch size. The chain owns all storage and tracks completion.
+Each chain keeps its selected resource for future allocations.
 
 ### Why `try_extend` Checks Control-Block Identity
 
@@ -412,12 +369,12 @@ implementation units import only the partitions they depend on:
 | Unit | Kind | Responsibility | Direct Module Imports |
 | --- | --- | --- | --- |
 | [`src/span.cppm`](../src/span.cppm) | Interface (`mbytes:span`) | `byte_span`, `mutable_byte_span`, `byte_range`, `as_byte_span` | `std` |
-| [`src/protocol.cppm`](../src/protocol.cppm) | Interface (`mbytes:protocol`) | Cursor/sink concepts, `from_chunks`, `bytes_view`, `counting_input`, `reader_ref`, `writer_ref`, algorithms | `std`, `:span`, `:buffer` |
+| [`src/protocol.cppm`](../src/protocol.cppm) | Interface (`mbytes:protocol`) | Cursor/sink concepts, `from_chunks`, `bytes_view`, `reader_ref`, `writer_ref`, algorithms | `std`, `:span` |
 | [`src/buffer.cppm`](../src/buffer.cppm) | Interface (`mbytes:buffer`) | `bytes`, `bytes_mut`, intrusive control blocks | `std`, `:span` |
-| [`src/chain.cppm`](../src/chain.cppm) | Interface (`mbytes:chain`) | `buffer_chain`, `cursor`, `make_cursor`, `retain`, `write_at_most` | `std`, `:span`, `:buffer`, `:protocol` |
+| [`src/chain.cppm`](../src/chain.cppm) | Interface (`mbytes:chain`) | `buffer_chain`, `cursor`, `make_cursor` | `std`, `:span`, `:buffer`, `:protocol` |
 | [`src/buffer.cc`](../src/buffer.cc) | Impl (`mbytes:buffer.impl`) | Allocation layouts, slicing, splitting, freezing | `std`, `:span`, `:buffer` |
 | [`src/chain.cc`](../src/chain.cc) | Impl (`mbytes:chain.impl`) | Chain growth, splitting, coalescing, `cursor` stepping | `std`, `:span`, `:buffer`, `:protocol`, `:chain` |
-| [`src/posix.cppm`](../src/posix.cppm) | Interface (`mbytes.posix`) | Re-exports `mbytes` and provides `iov_batch`, `fill_iov` and `prepare_iov` | `std`, `mbytes` |
+| [`src/posix.cppm`](../src/posix.cppm) | Interface (`mbytes.posix`) | Re-exports `mbytes`; provides `iov_batch` and `fill_iov` (`<sys/uio.h>` in GMF) | `std`, `mbytes` |
 
 ### Rebuild Isolation and Name Lookup (ADL)
 

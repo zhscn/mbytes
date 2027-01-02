@@ -1,16 +1,22 @@
 # mbytes
 
-`mbytes` is a C++20 module library for working with owned and fragmented byte
-buffers without unnecessary copies. It separates **buffer lifetime** (`bytes`,
-`bytes_mut`, `buffer_chain`) from **byte traversal and output**
-(`cursor`, `from_chunks`, `bytes_view`, `byte_sink`, `reader_ref`, `writer_ref`),
-allowing one parser or encoder to operate over contiguous spans, reference-counted
-buffer chains, or a third-party transport's native descriptors.
+`mbytes` gives C++20 parsers and encoders a common way to read and write
+bytes across buffer types. A parser can read a length with `read_be` and
+extract the frame body with `take_prefix`. Pass it a cursor over a span,
+a `buffer_chain`, or a transport's own sequence of fragments.
+
+Write codecs against the
+[cursor and sink concepts](docs/adapters.md#protocol-concepts-and-semantic-contracts).
+Let the application choose how to allocate, share, and recycle memory.
+The library provides `bytes`, `bytes_mut`, and
+`buffer_chain` for general use. If a transport already owns the data,
+[adapt its buffers in place](docs/adapters.md#choosing-an-integration-path)
+so it can keep using its native storage and I/O operations.
 
 - `import mbytes;` provides the core ownership types, cursor/sink concepts, and
   parsing algorithms using only the C++ standard library.
 - `import mbytes.posix;` (on UNIX platforms) re-exports `mbytes` and adds
-  `fill_iov` for `writev` output and `prepare_iov` for `readv` and `recvmsg`.
+  `fill_iov` for scatter-gather `writev` output.
 - [`<mbytes/ffi.h>`](include/mbytes/ffi.h) lets C and other foreign callers
   keep a buffer, share immutable slices and return the original storage to C++.
   The core library provides the C symbols.
@@ -21,8 +27,8 @@ buffer chains, or a third-party transport's native descriptors.
   projecting descriptors, streaming single-pass ranges, bridging
   `std::streambuf`, implementing custom cursors/sinks, and retaining external
   leases or DMA slots.
-- [Architecture and Design Notes](docs/design.md) — chunk-based cursor design,
-  intrusive reference counting, PMR memory layout, chain growth, and C++20 module partitions.
+- [Architecture and Design Notes](docs/design.md) — the boundary between
+  byte access and storage, cursor design, memory layout, and chain growth.
 - [Third-Party Interop Examples](examples/interop/README.md) — standalone builds
   integrating with Folly + Asio, ScyllaDB + Seastar, RocksDB + Abseil, and
   3FS + jemalloc.
@@ -78,7 +84,7 @@ int main() {
     auto payload = mbytes::bytes::from_static("abc"sv);
     mbytes::buffer_chain frame;
     if (!mbytes::write_be<std::uint16_t>(frame, 3)) return 1;
-    if (!mbytes::write_bytes(frame, payload)) return 1;
+    frame.append(std::move(payload));
     if (!mbytes::write_be<std::uint8_t>(frame, 0)) return 1;
 
     auto input = mbytes::make_cursor(frame);
@@ -146,18 +152,9 @@ Choose how storage enters `mbytes` based on who allocates and frees it:
 
 Use `buffer_chain chain;` for ordinary heap storage or
 `buffer_chain chain(resource);` to select a `std::pmr::memory_resource` for new
-data blocks and copies made by `pack(limit)` and `coalesce()`. The resource
-must outlive the chain and all slices backed by it. The first four segment descriptors fit
+data blocks and copies made by `coalesce()`. The resource must outlive the
+chain and all slices backed by it. The first four segment descriptors fit
 inline. Additional descriptors use a standard vector.
-
-The default block size starts at 512 bytes and doubles up to 128 KiB.
-Pass `mbytes::buffer_growth{.initial = 4096, .limit = 65536}` to the
-constructor, optionally after the memory resource, to set a different
-range. Choose `0 < initial <= limit`. Equal values select fixed growth.
-A field larger than the limit still gets a contiguous window large enough
-to hold it. The next allocation returns to the configured limit.
-`reserve_segments(n)` reserves descriptor storage for a total of `n`
-segments, leaving the payload and published length unchanged.
 
 - `chain.prepare(n)` reserves at least `n` contiguous bytes for one field.
   It may allocate a data block or space for another descriptor.
@@ -173,27 +170,6 @@ segments, leaving the payload and published length unchanged.
 - Discard borrowed windows, segment spans and cursors before modifying the
   chain, including calling `prepare` again. To retain a segment independently,
   copy its `bytes` handle.
-
-### Receiving into multiple windows
-
-Call `chain.prepare_many(windows, maximum)` with an array or span of
-`mutable_byte_span` values. It returns the number of entries filled, in
-write order. The array bounds the window count and the optional `maximum`
-bounds their combined length. The first window uses the current writable
-tail. Further blocks follow the chain's growth policy and memory resource.
-Use equal initial and limit values for fixed-size blocks.
-
-Fill the windows in order, then call `chain.commit(n)` with the actual byte
-count across all windows. The bytes appear after the existing data in the
-same chain. A short read leaves the unwritten suffix and later blocks
-available for reuse. `commit(0)` releases the reservation and publishes
-nothing. An excessive count returns `false` and leaves the batch pending.
-
-A chain accepts one outstanding batch. Empty output, a zero byte budget
-or a pending batch returns zero windows. Until completion, `prepare` and
-`writable_tail` return empty spans. Finish the batch before changing the
-chain's segments, including splitting, packing or joining chains. Keep the
-chain and descriptors alive until the transport stops using them.
 
 ### Joining chains
 
@@ -223,16 +199,6 @@ non-empty source leaves it empty and ready for new writes. Keep any resources
 backing the transferred segments alive until their final release.
 Appending or prepending a chain to itself duplicates its committed sequence
 once. A self-move leaves it unchanged.
-
-### Packing small segments for transmission
-
-When a message contains many tiny fields, `chain.pack(4096)` combines
-consecutive whole segments into groups of at most 4096 bytes each.
-The limit applies to each group. Larger segments and singletons keep
-their original storage. Adjacent slices of one owner can share a single
-descriptor. Other groups require a copy. Call `pack` before creating
-cursors or filling an `iovec` array. Plain `append` and `prepend` preserve
-the input segmentation.
 
 ### Writing, Splitting, and Coalescing
 
@@ -314,57 +280,12 @@ request returns zero. Keep the input and output storage disjoint.
 | --- | --- |
 | `read_at_most(input, dst)` | Copy from any `byte_input` until the destination fills or input ends. Leave the rest of `dst` untouched. |
 | `skip_at_most(input, n)` | Consume up to `n` bytes across chunks. |
-| `skip_while(input, pred)` | Consume the longest prefix of bytes accepted by `pred(std::byte)`. Leave the first rejected byte unread. |
 | `write_at_most(sink, src)` | Fill successive windows until all bytes are written, no space is available, or a commit fails. Resume with `src.subspan(written)`. |
 
-Wrap a position in `counting_input in(cursor)` to track `in.consumed()`
-from that position. The wrapper stores its input by value. Copies of a
-forward cursor keep independent counts. Move a single-pass input into the
-wrapper to continue consuming it there.
-
-`can_advance(input, n)` tests availability on a sized or forward cursor.
-`peek_exact(input, scratch)` returns an optional contiguous span as long as
-`scratch`. It borrows the current chunk when the prefix fits and otherwise
-copies the prefix into the supplied scratch space. Keep both sources alive
-and disjoint. Short input leaves scratch untouched. Both operations also
-accept `reader_ref` and preserve the read position.
-
-### Scanning and retaining a frame
-
-`take_until` finds the first complete delimiter across chunks, consumes it
-and returns a borrowed view of the preceding bytes. It accepts a `char`,
-`std::byte`, `std::string_view` or `byte_span`. An empty or missing delimiter
-returns `std::nullopt` and leaves the input unchanged. A delimiter at the
-current position yields a successful empty view.
-
-`take_while` returns the longest matching prefix as a view, which may be
-empty. Both operations require a forward cursor. Call `retain(view)` when
-the bytes need to outlive the input.
-
-```cpp
-import std;
-import mbytes;
-
-int main() {
-    using namespace std::literals;
-    std::array parts{"GET /items\r"sv, "\nnext"sv};
-    mbytes::counting_input input(mbytes::from_chunks(parts));
-    auto line = mbytes::take_until(input, "\r\n"sv);
-    if (!line) return 1;
-    auto method = mbytes::take_while(*line, [](std::byte b) {
-        return b != std::byte{' '};
-    });
-    auto saved = mbytes::retain(method);
-    return saved.size() == 3 && input.consumed() == 12 ? 0 : 1;
-}
-```
-
-`retain(cursor)` returns a `buffer_chain` holding the remaining bytes of a
-forward cursor and preserves its position. Cursors over `bytes` and
-`buffer_chain` share immutable slices. Keep the original descriptors stable
-until the borrow ends. Spans, mutable storage and ordinary `from_chunks`
-projections supply borrowed data, so retaining them copies the visible bytes.
-Any external resources backing shared slices must outlive those slices.
+Use `can_advance(input, n)` on a `sized_byte_cursor` or `forward_byte_cursor`
+to check whether the next `n` bytes are available. The cursor stays in place.
+If you need to read the entire field, `read_exact` already checks for short
+input before copying.
 
 ### Reading, Framing, and Type Erasure
 
@@ -418,10 +339,6 @@ Key traversal and output operations:
   - `compare(a, b)` lexicographically compares two `forward_byte_cursor` values
     (`std::strong_ordering`).
 - **Sinks, field writers, and streaming copies**:
-  - `write_bytes(sink, payload)` publishes an entire immutable `bytes` value
-    or returns `false` with the published length unchanged. A `buffer_chain`
-    shares the payload. A sink with only the basic protocol uses
-    `write_exact` to copy it. A `writer_ref` preserves the sink's behavior.
   - `write_exact(sink, byte_span)`, `write_be<T>(sink, value)`, and
     `write_le<T>(sink, value)` reserve contiguous space via `prepare(sink, n)`
     and publish it with `sink.commit(n)` in one step, working on any `byte_sink`
@@ -467,41 +384,6 @@ void write_all(int fd, mbytes::cursor input) {
 Keep the underlying buffer owner alive for the entire duration of the write (or
 until the asynchronous completion callback fires) and treat the resulting
 `iovec` array as read-only output descriptors.
-
-### Vectored POSIX receive
-
-Use `prepare_iov` to write directly into a chain that may already contain
-an incomplete frame. The adapter fills the caller's descriptors and returns
-the entry count and total byte budget. This example returns the number of
-bytes appended, zero on EOF, or an empty optional on failure.
-
-```cpp
-#include <sys/uio.h>
-
-import std;
-import mbytes.posix;
-
-std::optional<std::size_t> receive_once(int fd, mbytes::buffer_chain& input) {
-    std::array<iovec, 16> vec{};
-    auto batch = mbytes::prepare_iov(input, vec, 65536);
-    if (!batch.count) return std::nullopt;
-    auto n = ::readv(fd, vec.data(), static_cast<int>(batch.count));
-    if (n < 0) {
-        (void)input.commit(0);
-        return std::nullopt;
-    }
-    auto received = static_cast<std::size_t>(n);
-    if (!input.commit(received)) return std::nullopt;
-    return received;
-}
-```
-
-Use an array within the platform's I/O vector limit. For `recvmsg`, commit
-only the number of bytes actually stored, even when the transport reports
-the full length of a truncated datagram. For asynchronous I/O, wait for
-completion before committing or releasing the reservation. Parse the
-published bytes with `make_cursor(input)` and use `split_to` to extract
-complete frames.
 
 ---
 

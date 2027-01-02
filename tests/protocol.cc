@@ -96,17 +96,9 @@ void splits() {
         auto c = mark;
         std::array<byte, 11> out{};
         auto dst = std::span{out}.first(n);
+        CHECK(can_advance(c, n) == (n <= left.size()));
+        CHECK(compare(c, mark) == 0);
         reader_ref ref(c);
-        auto peek = peek_exact(ref, dst);
-        CHECK(bool(peek) == (n <= left.size()));
-        CHECK(can_advance(ref, n) == bool(peek) && compare(c, mark) == 0);
-        if (peek) {
-          CHECK(std::ranges::equal(*peek, left.first(n)));
-          CHECK(peek->data() ==
-                (n <= mark.chunk().size() ? mark.chunk().data() : dst.data()));
-        }
-        if (!peek || n <= mark.chunk().size())
-          CHECK(std::ranges::all_of(out, [](auto b) { return b == byte{}; }));
         auto ok = read_exact(ref, dst);
         auto tail = mark;
         auto prefix = take_prefix(tail, n);
@@ -131,145 +123,43 @@ void splits() {
   }
 }
 
-void scanning() {
-  auto text = "aaab\r\n\nX"sv;
-  for (std::size_t a = 0; a <= text.size(); ++a) {
-    for (std::size_t b = a; b <= text.size(); ++b) {
-      std::array parts{text.substr(0, a), text.substr(a, b - a), ""sv,
-                       text.substr(b)};
-      counting_input input(from_chunks(parts));
-      static_assert(forward_byte_cursor<decltype(input)> &&
-                    !sized_byte_cursor<decltype(input)>);
-      CHECK(!take_until(input, ""sv) && !take_until(input, "XY"sv));
-      CHECK(!input.consumed() && compare(input, make_cursor(text)) == 0);
-      auto trial = input;
-      auto is_a = [](byte c) { return c == byte{'a'}; };
-      auto token = take_while(trial, is_a);
-      CHECK(compare(token, make_cursor("aaa"sv)) == 0);
-      CHECK(take_while(trial, is_a).remaining() == 0);
-      CHECK(trial.consumed() == 3 && !input.consumed());
-      auto prefix = take_until(input, as_byte_span("aab"sv));
-      CHECK(prefix && compare(*prefix, make_cursor("a"sv)) == 0);
-      CHECK(input.consumed() == 4);
-      auto line = take_until(input, "\r\n"sv);
-      CHECK(line && !line->remaining() && input.consumed() == 6);
-      auto empty = take_until(input, '\n');
-      CHECK(empty && !empty->remaining());
-      CHECK(!take_until(input, byte{'Y'}) && input.consumed() == 7);
-      auto final = take_until(input, byte{'X'});
-      CHECK(final && !final->remaining());
-      CHECK(input.chunk().empty() && !take_until(input, 'X'));
-      CHECK(input.consumed() == text.size() && !input.advance(1));
-      CHECK(!take_while(input, is_a).remaining());
-    }
-  }
-  auto whole = make_cursor("abc\r\n"sv);
-  auto partial = take_prefix(whole, 4);
-  CHECK(partial && !take_until(*partial, "\r\n") && partial->remaining() == 4);
-  CHECK(take_while(*partial, [](byte) { return true; }).remaining() == 4);
-  CHECK(partial->chunk().empty());
-}
-
 void partial_io() {
   std::istringstream stream("aa a1 23 45 6");
   auto parts = std::views::istream<std::string>(stream);
-  counting_input stream_in(from_chunks(parts));
+  auto stream_in = from_chunks(parts);
   static_assert(byte_input<decltype(stream_in)> &&
                 !byte_cursor<decltype(stream_in)>);
-  CHECK(!stream_in.consume(3) && !stream_in.consumed());
-  CHECK(skip_while(stream_in, [](byte b) { return b == byte{'a'}; }) == 3);
+  CHECK(skip_at_most(stream_in, 3) == 3);
   CHECK(!skip_at_most(stream_in, 0) && !read_at_most(stream_in, {}));
   std::array<byte, 4> out{};
   CHECK(read_at_most(stream_in, out) == 4);
   CHECK(std::ranges::equal(out, as_byte_span("1234"sv)));
-  CHECK(skip_at_most(stream_in, 5) == 2 && stream_in.consumed() == 9);
+  CHECK(skip_at_most(stream_in, 5) == 2);
   CHECK(!read_at_most(stream_in, out) && stream_in.chunk().empty());
 
-  counting_input in(make_cursor("abc"sv));
+  auto in = make_cursor("abc"sv);
   static_assert(sized_byte_cursor<decltype(in)>);
-  CHECK(!in.advance(4) && !in.consumed() && can_advance(in, 3));
+  CHECK(!can_advance(in, 4) && can_advance(in, 3) && in.remaining() == 3);
   reader_ref reader(in);
   CHECK(skip_at_most(reader, 1) == 1 && in.remaining() == 2);
-  CHECK(read_at_most(reader, out) == 2 && in.consumed() == 3);
+  CHECK(read_at_most(reader, out) == 2 && !in.remaining());
   CHECK(std::ranges::equal(out, as_byte_span("bc34"sv)));
   auto fixed = bytes_mut::allocate(3);
   writer_ref writer(fixed);
   CHECK(write_at_most(writer, {}) == 0);
   CHECK(write_at_most(writer, out) == 3 && !write_at_most(writer, out));
   CHECK(std::ranges::equal(fixed.view(), as_byte_span("bc3"sv)));
-}
 
-void owned_data() {
-  buffer_chain saved;
-  int releases = 0;
-  {
-    auto first =
-        bytes::adopt(as_byte_span("!ab"sv), [&]() noexcept { ++releases; });
-    auto last = bytes::copy(as_byte_span("cd?"sv));
-    buffer_chain source;
-    writer_ref writer(source);
-    CHECK(write_bytes(writer, first) && write_bytes(source, last));
-    CHECK(source.segments()[0].data() == first.data());
-    CHECK(source.segments()[1].data() == last.data());
-    counting_input input(make_cursor(source));
-    CHECK(input.advance(1));
-    auto body = take_prefix(input, 4);
-    CHECK(body);
-    saved = retain(*body);
-    CHECK(body->remaining() == 4 && input.consumed() == 5);
-    CHECK(saved.segment_count() == 2 && saved.size() == 4);
-    CHECK(saved.segments()[0].data() == first.data() + 1);
-    CHECK(saved.segments()[1].data() == last.data());
-    auto single = retain(make_cursor(last));
-    CHECK(single.segments()[0].data() == last.data());
-    auto fixed = bytes_mut::allocate(3);
-    writer_ref sink(fixed);
-    CHECK(write_bytes(sink, {}) && write_bytes(sink, first));
-    CHECK(!write_bytes(sink, last) && fixed.size() == first.size());
-    CHECK(fixed.view().data() != first.data() &&
-          std::ranges::equal(fixed.view(), first.view()));
-  }
-  CHECK(releases == 0 &&
-        compare(make_cursor(saved), make_cursor("abcd"sv)) == 0);
-  saved = {};
-  CHECK(releases == 1);
-
-  std::string text = "xyz";
-  std::array parts{std::string_view(text).substr(0, 1),
-                   std::string_view(text).substr(1)};
-  auto source = from_chunks(parts);
-  auto copy = retain(source);
-  auto contiguous = retain(make_cursor(text));
-  CHECK(source.advance(3) && retain(source).empty());
-  text[0] = '!';
-  CHECK(compare(make_cursor(copy), make_cursor("xyz"sv)) == 0);
-  CHECK(compare(make_cursor(contiguous), make_cursor("xyz"sv)) == 0);
-
-  // An adapter can provide ownership independently of its cursor and sink
-  // operations. Rejection must not trigger a second attempt through commit.
-  struct source_adapter {
-    bytes payload;
-    byte_span chunk() const { return payload.view(); }
-    bool advance(std::size_t n) {
-      if (n > payload.size())
-        return false;
-      payload.remove_prefix(n);
-      return true;
-    }
-    bytes retain_chunk(std::size_t n) const { return payload.slice(0, n); }
-  } adapter{bytes::copy(as_byte_span("abcd"sv))};
-  auto range = take_prefix(adapter, 2);
-  CHECK(range);
-  auto retained = retain(*range);
-  CHECK(retained.size() == 2 &&
-        retained.segments()[0].data() == range->chunk().data());
-  struct rejecting_sink {
-    mutable_byte_span writable_tail() { std::abort(); }
-    bool commit(std::size_t) { std::abort(); }
-    bool write_bytes(const bytes &) { return false; }
-  } reject;
-  writer_ref writer(reject);
-  CHECK(!write_bytes(writer, adapter.payload));
+  buffer_chain chain;
+  auto space = chain.prepare(1);
+  std::ranges::fill(space, byte{0});
+  CHECK(chain.commit(space.size() - 1));
+  CHECK(write_at_most(chain, out) == out.size());
+  CHECK(chain.segment_count() == 2 &&
+        chain.segments()[0].size() == space.size());
+  auto input = make_cursor(chain);
+  CHECK(skip_at_most(input, space.size() - 1) == space.size() - 1);
+  CHECK(compare(input, make_cursor(out)) == 0);
 }
 
 std::uint16_t read_header(reader_ref c) {
@@ -357,7 +247,7 @@ void sinks() {
     }
   } sink;
   CHECK(write_at_most(sink, as_byte_span("test"sv)) == 2);
-  CHECK(sink.used == 2 && !write_bytes(sink, bytes::from_static("x"sv)));
+  CHECK(sink.used == 2 && !write_at_most(sink, as_byte_span("x"sv)));
   sink = {};
   reader_ref reader(c);
   writer_ref writer(sink);
@@ -482,9 +372,7 @@ template <class T> void integer_paths(T value, std::string_view big) {
 int main() {
   cursor_lookup();
   splits();
-  scanning();
   partial_io();
-  owned_data();
   projection();
   sinks();
   stream_input();

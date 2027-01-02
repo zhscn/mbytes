@@ -47,26 +47,6 @@ invariants below:
 
 ---
 
-### Preserving ownership through adapters
-
-An asynchronous consumer may keep a frame after the parser advances or the
-receive queue releases its descriptors. `retain(input)` walks a copy of the
-forward cursor and returns an owning chain. A cursor can implement
-`bytes retain_chunk(std::size_t n) const` to return an immutable handle to
-the first `n` bytes of the current chunk. Keep the position unchanged and
-ensure that the handle keeps its bytes alive. A bounded view may request
-only part of the underlying chunk. The generic fallback copies each visible
-chunk. `from_chunks` projections expose spans, so they use this fallback.
-
-An encoder can pass an existing handle to `mbytes::write_bytes(out, payload)`.
-A sink that can attach an immutable slice can implement
-`bool write_bytes(const mbytes::bytes& payload)`. Publish the entire payload
-in order and keep its storage alive, or return `false` with the published
-bytes unchanged. A sink that queues work must keep its own handle until the
-work completes. The generic algorithm skips empty payloads, propagates
-rejection, and uses `write_exact` when the member is absent. `writer_ref`
-forwards this choice to the borrowed sink.
-
 ## 1. Project Descriptor Sequences with `from_chunks`
 
 When a transport exposes an iterable range of packet or buffer descriptors, pass
