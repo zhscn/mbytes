@@ -205,10 +205,10 @@ bytes buffer_chain::coalesce_impl(std::pmr::memory_resource *resource) const {
 }
 
 void cursor::next() noexcept {
-  if (!rest_.empty()) {
-    chunk_ = rest_.front().view();
-    rest_ = rest_.subspan(1);
-  }
+  if (!parts_.empty())
+    parts_ = parts_.subspan(1);
+  if (!parts_.empty())
+    chunk_ = parts_.front().view();
 }
 
 bool cursor::advance(std::size_t n) noexcept {

@@ -54,6 +54,10 @@ public:
 
   void append(bytes part) { insert(std::move(part), false); }
   void prepend(bytes part) { insert(std::move(part), true); }
+  [[nodiscard]] bool write_bytes(const bytes &payload) {
+    append(payload);
+    return true;
+  }
 
   // Deduce the chain argument so append({}) still selects an empty bytes.
   template <class C>
@@ -77,7 +81,8 @@ public:
 // A cursor borrows a stable source. Copies track their positions independently.
 export class cursor {
   byte_span chunk_;
-  std::span<const bytes> rest_;
+  // Keep the current descriptor while reading a suffix of its payload.
+  std::span<const bytes> parts_;
   std::size_t remaining_ = 0;
 
   void next() noexcept;
@@ -85,10 +90,12 @@ export class cursor {
 public:
   explicit cursor(byte_span input) noexcept
       : chunk_(input), remaining_(input.size()) {}
-  explicit cursor(const bytes &input) noexcept : cursor(input.view()) {}
+  explicit cursor(const bytes &input) noexcept
+      : chunk_(input.view()), parts_(&input, 1), remaining_(input.size()) {}
   explicit cursor(const buffer_chain &input) noexcept
-      : rest_(input.segments()), remaining_(input.size()) {
-    next();
+      : parts_(input.segments()), remaining_(input.size()) {
+    if (!parts_.empty())
+      chunk_ = parts_.front().view();
   }
   template <std::ranges::contiguous_range R>
     requires(!std::ranges::borrowed_range<R>)
@@ -98,6 +105,14 @@ public:
 
   std::size_t remaining() const noexcept { return remaining_; }
   byte_span chunk() const noexcept { return chunk_; }
+  [[nodiscard]] bytes retain_chunk(std::size_t n) const {
+    if (n > chunk_.size())
+      invalid_buffer_range();
+    if (parts_.empty())
+      return bytes::copy(chunk_.first(n));
+    auto &part = parts_.front();
+    return part.slice(part.size() - chunk_.size(), n);
+  }
   [[nodiscard]] bool advance(std::size_t n) noexcept;
   [[nodiscard]] bool read_exact(mutable_byte_span out) noexcept;
 
@@ -123,5 +138,28 @@ export cursor make_cursor(const bytes_mut &&) = delete;
 export cursor make_cursor(const buffer_chain &&) = delete;
 export template <byte_range R> [[nodiscard]] cursor make_cursor(R &&r) {
   return cursor(mbytes::as_byte_span(std::forward<R>(r)));
+}
+
+export template <byte_sink S>
+[[nodiscard]] std::size_t write_at_most(S &output, byte_span in) {
+  auto input = make_cursor(in);
+  return mbytes::copy_to(input, output);
+}
+
+// Retain only the visible range. A span alone cannot extend a payload's life.
+export template <forward_byte_cursor C>
+[[nodiscard]] buffer_chain retain(C input) {
+  buffer_chain result;
+  for (;;) {
+    auto part = input.chunk();
+    if (part.empty())
+      break;
+    if constexpr (retains_chunk<C>)
+      result.append(input.retain_chunk(part.size()));
+    else
+      result.append(bytes::copy(part));
+    (void)input.advance(part.size());
+  }
+  return result;
 }
 } // namespace mbytes

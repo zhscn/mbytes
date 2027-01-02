@@ -89,6 +89,31 @@ their source cannot cheaply provide:
   visits at most the fragments needed for `out.size()` rather than scanning to
   the end of a potentially long chain.
 
+### Scanning across chunk boundaries
+
+`read_at_most`, `skip_at_most` and `skip_while` consume only the current
+chunk at each step. They work on a single-pass source even when the next
+read overwrites the current chunk. A borrowed result needs stable storage
+and independent positions, so `take_while` and `take_until` scan a copy of
+a forward cursor. After a failed delimiter match, the next search starts
+one byte after the candidate's start. This finds overlapping matches such
+as `aab` in `aaab`. The caller advances only after the full delimiter is
+available. The returned view ends before the delimiter.
+
+`counting_input` owns its position and records each successful advance or
+consume. Copies include the current count, so a parser can discard a trial
+position and its count together. Keep the total within `std::size_t`.
+
+### Retaining the visible payload
+
+The native cursor borrows a span of descriptors starting at the current
+segment. Its unread chunk is a suffix of that segment. Subtracting the
+suffix length from the segment length gives the offset for a shared slice.
+Both `bytes_view` and `counting_input` pass the requested length through
+to the underlying cursor. This keeps a retained frame within its bounds
+when the final segment also contains the next frame. Inputs that supply
+only borrowed spans use a copy. See the [adapter contracts](adapters.md#preserving-ownership-through-adapters).
+
 ### Two-Pointer Type Erasure (`reader_ref` and `writer_ref`)
 
 Templating small helpers gives full inlining, while large protocol parsers and
@@ -101,6 +126,9 @@ allocation or virtual base classes:
   concrete type.
 - `reader_ref::read_exact` dispatches through `ops_->read` once and runs the
   chunk-copy loop directly on the concrete `forward_byte_cursor`.
+- `peek_exact` and `can_advance` inspect the underlying cursor through the
+  same table. `writer_ref` dispatches `write_bytes` to the concrete sink so
+  the encoder can pass through an existing payload across this boundary.
 - Both handles are move-only and borrow an lvalue. Because `reader_ref` aliases
   one caller-owned cursor instance, it cannot synthesize independent cursor
   copies—operations like `take_prefix` remain on typed `forward_byte_cursor`
@@ -327,9 +355,9 @@ implementation units import only the partitions they depend on:
 | Unit | Kind | Responsibility | Direct Module Imports |
 | --- | --- | --- | --- |
 | [`src/span.cppm`](../src/span.cppm) | Interface (`mbytes:span`) | `byte_span`, `mutable_byte_span`, `byte_range`, `as_byte_span` | `std` |
-| [`src/protocol.cppm`](../src/protocol.cppm) | Interface (`mbytes:protocol`) | Cursor/sink concepts, `from_chunks`, `bytes_view`, `reader_ref`, `writer_ref`, algorithms | `std`, `:span` |
+| [`src/protocol.cppm`](../src/protocol.cppm) | Interface (`mbytes:protocol`) | Cursor/sink concepts, `from_chunks`, `bytes_view`, `counting_input`, `reader_ref`, `writer_ref`, algorithms | `std`, `:span`, `:buffer` |
 | [`src/buffer.cppm`](../src/buffer.cppm) | Interface (`mbytes:buffer`) | `bytes`, `bytes_mut`, intrusive control blocks | `std`, `:span` |
-| [`src/chain.cppm`](../src/chain.cppm) | Interface (`mbytes:chain`) | `buffer_chain`, `cursor`, `make_cursor` | `std`, `:span`, `:buffer`, `:protocol` |
+| [`src/chain.cppm`](../src/chain.cppm) | Interface (`mbytes:chain`) | `buffer_chain`, `cursor`, `make_cursor`, `retain`, `write_at_most` | `std`, `:span`, `:buffer`, `:protocol` |
 | [`src/buffer.cc`](../src/buffer.cc) | Impl (`mbytes:buffer.impl`) | Allocation layouts, slicing, splitting, freezing | `std`, `:span`, `:buffer` |
 | [`src/chain.cc`](../src/chain.cc) | Impl (`mbytes:chain.impl`) | Chain growth, splitting, coalescing, `cursor` stepping | `std`, `:span`, `:buffer`, `:protocol`, `:chain` |
 | [`src/posix.cppm`](../src/posix.cppm) | Interface (`mbytes.posix`) | Re-exports `mbytes`; provides `iov_batch` and `fill_iov` (`<sys/uio.h>` in GMF) | `std`, `mbytes` |

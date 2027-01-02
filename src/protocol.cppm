@@ -2,6 +2,7 @@ export module mbytes:protocol;
 
 import std;
 import :span;
+import :buffer;
 
 namespace mbytes {
 // An empty chunk marks the logical end. A failed advance leaves the position
@@ -208,6 +209,99 @@ template <byte_input C> void consume_chunk(C &input, std::size_t n) {
     (void)input.consume(n);
 }
 
+template <class C>
+concept retains_chunk = requires(const C &input, std::size_t n) {
+  { input.retain_chunk(n) } -> std::same_as<bytes>;
+};
+
+// Count successful advances on this position. Speculative copies have their
+// own counters, just as they have their own read positions.
+export template <byte_input C> class counting_input {
+  C input_;
+  std::size_t consumed_ = 0;
+
+  bool record(bool advanced, std::size_t n) {
+    if (!advanced)
+      return false;
+    if (n > std::numeric_limits<std::size_t>::max() - consumed_)
+      invalid_buffer_range();
+    consumed_ += n;
+    return true;
+  }
+
+public:
+  explicit counting_input(C input) : input_(std::move(input)) {}
+  byte_span chunk() const { return input_.chunk(); }
+  std::size_t consumed() const noexcept { return consumed_; }
+  std::size_t remaining() const
+    requires sized_byte_cursor<C>
+  {
+    return input_.remaining();
+  }
+  [[nodiscard]] bytes retain_chunk(std::size_t n) const
+    requires retains_chunk<C>
+  {
+    return input_.retain_chunk(n);
+  }
+  [[nodiscard]] bool advance(std::size_t n)
+    requires byte_cursor<C>
+  {
+    return record(input_.advance(n), n);
+  }
+  [[nodiscard]] bool consume(std::size_t n)
+    requires(!byte_cursor<C>)
+  {
+    return record(input_.consume(n), n);
+  }
+};
+
+export template <byte_input C>
+[[nodiscard]] std::size_t skip_at_most(C &input, std::size_t n) {
+  std::size_t skipped = 0;
+  while (skipped < n) {
+    auto step = std::min(input.chunk().size(), n - skipped);
+    if (!step)
+      break;
+    mbytes::consume_chunk(input, step);
+    skipped += step;
+  }
+  return skipped;
+}
+
+export template <byte_input C>
+[[nodiscard]] std::size_t read_at_most(C &input, mutable_byte_span out) {
+  std::size_t copied = 0;
+  while (copied < out.size()) {
+    auto part = input.chunk();
+    if (part.empty())
+      break;
+    auto n = std::min(part.size(), out.size() - copied);
+    std::memcpy(out.data() + copied, part.data(), n);
+    mbytes::consume_chunk(input, n);
+    copied += n;
+  }
+  return copied;
+}
+
+export template <byte_input C, class F>
+  requires std::predicate<F &, std::byte>
+std::size_t skip_while(C &input, F &&accept) {
+  std::size_t skipped = 0;
+  for (;;) {
+    auto part = input.chunk();
+    std::size_t n = 0;
+    while (n < part.size() && std::invoke(accept, std::byte(part[n])))
+      ++n;
+    if (n > std::numeric_limits<std::size_t>::max() - skipped)
+      invalid_buffer_range();
+    if (n)
+      mbytes::consume_chunk(input, n);
+    skipped += n;
+    if (!n || n < part.size())
+      return skipped;
+  }
+}
+
 template <class T>
 concept integer = std::unsigned_integral<T> && !std::same_as<T, bool>;
 
@@ -306,6 +400,13 @@ public:
     return true;
   }
   auto chunks() const { return mbytes::chunks(*this); }
+  [[nodiscard]] bytes retain_chunk(std::size_t n) const
+    requires retains_chunk<C>
+  {
+    if (n > left_)
+      invalid_buffer_range();
+    return start_.retain_chunk(n);
+  }
 };
 
 export template <forward_byte_cursor C>
@@ -313,26 +414,92 @@ export template <forward_byte_cursor C>
   return bytes_view<C>::take(input, n);
 }
 
+export template <forward_byte_cursor C, class F>
+  requires std::predicate<F &, std::byte>
+[[nodiscard]] bytes_view<C> take_while(C &input, F &&accept) {
+  auto probe = input;
+  auto n = mbytes::skip_while(probe, accept);
+  return *mbytes::take_prefix(input, n);
+}
+
+// Try each candidate on a copy so a partial match cannot hide an overlapping
+// delimiter or consume the start of an incomplete frame.
+export template <forward_byte_cursor C>
+[[nodiscard]] std::optional<bytes_view<C>> take_until(C &input,
+                                                      byte_span delimiter) {
+  if (delimiter.empty())
+    return std::nullopt;
+  counting_input<C> scan(input);
+  for (;;) {
+    mbytes::skip_while(scan,
+                       [&](std::byte b) { return b != delimiter.front(); });
+    if (scan.chunk().empty())
+      return std::nullopt;
+    auto match = scan;
+    auto rest = delimiter;
+    while (!rest.empty()) {
+      auto part = match.chunk();
+      if (part.empty())
+        return std::nullopt;
+      auto n = std::min(part.size(), rest.size());
+      if (std::memcmp(part.data(), rest.data(), n))
+        break;
+      (void)match.advance(n);
+      rest = rest.subspan(n);
+    }
+    if (rest.empty()) {
+      auto result = mbytes::take_prefix(input, scan.consumed());
+      (void)input.advance(delimiter.size());
+      return result;
+    }
+    (void)scan.advance(1);
+  }
+}
+
+export template <forward_byte_cursor C>
+[[nodiscard]] auto take_until(C &input, std::string_view delimiter) {
+  return mbytes::take_until(input, mbytes::as_byte_span(delimiter));
+}
+export template <forward_byte_cursor C>
+[[nodiscard]] auto take_until(C &input, std::byte delimiter) {
+  return mbytes::take_until(input, byte_span{&delimiter, 1});
+}
+export template <forward_byte_cursor C>
+[[nodiscard]] auto take_until(C &input, char delimiter) {
+  return mbytes::take_until(input, static_cast<std::byte>(delimiter));
+}
+
+export template <class C>
+  requires(sized_byte_cursor<C> || forward_byte_cursor<C>)
+[[nodiscard]] bool can_advance(const C &input, std::size_t n) {
+  if constexpr (sized_byte_cursor<C>)
+    return n <= input.remaining();
+  else {
+    if (n <= input.chunk().size())
+      return true;
+    auto probe = input;
+    return probe.advance(n);
+  }
+}
+
 // Check availability before writing the destination. For unsized input, stop
 // probing once the requested prefix fits.
 export template <forward_byte_cursor C>
 [[nodiscard]] bool read_exact(C &input, mutable_byte_span out) {
-  if constexpr (sized_byte_cursor<C>) {
-    if (out.size() > input.remaining())
-      return false;
-  } else if (out.size() > input.chunk().size()) {
-    auto probe = input;
-    if (!probe.advance(out.size()))
-      return false;
-  }
-  while (!out.empty()) {
-    auto part = input.chunk();
-    auto n = std::min(part.size(), out.size());
-    std::memcpy(out.data(), part.data(), n);
-    out = out.subspan(n);
-    (void)input.advance(n);
-  }
-  return true;
+  return mbytes::can_advance(input, out.size()) &&
+         mbytes::read_at_most(input, out) == out.size();
+}
+
+export template <forward_byte_cursor C>
+[[nodiscard]] std::optional<byte_span> peek_exact(const C &input,
+                                                  mutable_byte_span scratch) {
+  auto part = input.chunk();
+  if (part.size() >= scratch.size())
+    return part.first(scratch.size());
+  auto probe = input;
+  if (!mbytes::read_exact(probe, scratch))
+    return std::nullopt;
+  return byte_span{scratch};
 }
 
 // A non-owning, single-position handle for non-template parser interfaces.
@@ -341,6 +508,8 @@ export class reader_ref {
     byte_span (*chunk)(const void *);
     bool (*advance)(void *, std::size_t);
     bool (*read)(void *, mutable_byte_span);
+    bool (*can_advance)(const void *, std::size_t);
+    std::optional<byte_span> (*peek)(const void *, mutable_byte_span);
   };
   template <class C>
   static constexpr operations table{
@@ -348,6 +517,12 @@ export class reader_ref {
       [](void *p, std::size_t n) { return static_cast<C *>(p)->advance(n); },
       [](void *p, mutable_byte_span out) {
         return mbytes::read_exact(*static_cast<C *>(p), out);
+      },
+      [](const void *p, std::size_t n) {
+        return mbytes::can_advance(*static_cast<const C *>(p), n);
+      },
+      [](const void *p, mutable_byte_span out) {
+        return mbytes::peek_exact(*static_cast<const C *>(p), out);
       }};
   void *state_;
   const operations *ops_;
@@ -365,11 +540,51 @@ public:
   [[nodiscard]] bool read_exact(mutable_byte_span out) {
     return ops_->read(state_, out);
   }
+  [[nodiscard]] bool can_advance(std::size_t n) const {
+    return ops_->can_advance(state_, n);
+  }
+  [[nodiscard]] std::optional<byte_span>
+  peek_exact(mutable_byte_span out) const {
+    return ops_->peek(state_, out);
+  }
 };
 
 export [[nodiscard]] inline bool read_exact(reader_ref &input,
                                             mutable_byte_span out) {
   return input.read_exact(out);
+}
+
+export [[nodiscard]] inline bool can_advance(const reader_ref &input,
+                                             std::size_t n) {
+  return input.can_advance(n);
+}
+
+export [[nodiscard]] inline std::optional<byte_span>
+peek_exact(const reader_ref &input, mutable_byte_span scratch) {
+  return input.peek_exact(scratch);
+}
+
+export template <byte_sink S>
+[[nodiscard]] bool write_exact(S &output, byte_span in) {
+  if (in.empty())
+    return true;
+  auto dst = mbytes::prepare(output, in.size());
+  if (dst.empty())
+    return false;
+  std::memcpy(dst.data(), in.data(), in.size());
+  return output.commit(in.size());
+}
+
+export template <byte_sink S>
+[[nodiscard]] bool write_bytes(S &output, const bytes &payload) {
+  if (payload.empty())
+    return true;
+  if constexpr (requires {
+                  { output.write_bytes(payload) } -> std::same_as<bool>;
+                })
+    return output.write_bytes(payload);
+  else
+    return mbytes::write_exact(output, payload.view());
 }
 
 // Borrow the sink and dispatch only the operations used by the encoder.
@@ -378,6 +593,7 @@ export class writer_ref {
     mutable_byte_span (*tail)(void *);
     mutable_byte_span (*prepare)(void *, std::size_t);
     bool (*commit)(void *, std::size_t);
+    bool (*write)(void *, const bytes &);
   };
   template <class S>
   static constexpr operations table{
@@ -385,7 +601,10 @@ export class writer_ref {
       [](void *p, std::size_t n) {
         return mbytes::prepare(*static_cast<S *>(p), n);
       },
-      [](void *p, std::size_t n) { return static_cast<S *>(p)->commit(n); }};
+      [](void *p, std::size_t n) { return static_cast<S *>(p)->commit(n); },
+      [](void *p, const bytes &payload) {
+        return mbytes::write_bytes(*static_cast<S *>(p), payload);
+      }};
   void *state_;
   const operations *ops_;
 
@@ -403,6 +622,9 @@ public:
     return ops_->prepare(state_, minimum);
   }
   [[nodiscard]] bool commit(std::size_t n) { return ops_->commit(state_, n); }
+  [[nodiscard]] bool write_bytes(const bytes &payload) {
+    return ops_->write(state_, payload);
+  }
 };
 
 export template <byte_input C, byte_sink S>
@@ -462,17 +684,6 @@ export template <integer T, class C>
   requires(forward_byte_cursor<C> || std::same_as<C, reader_ref>)
 [[nodiscard]] std::optional<T> read_le(C &input) {
   return mbytes::read_integer<T, true>(input);
-}
-
-export template <byte_sink S>
-[[nodiscard]] bool write_exact(S &output, byte_span in) {
-  if (in.empty())
-    return true;
-  auto dst = mbytes::prepare(output, in.size());
-  if (dst.empty())
-    return false;
-  std::memcpy(dst.data(), in.data(), in.size());
-  return output.commit(in.size());
 }
 
 template <integer T, bool Little, byte_sink S>

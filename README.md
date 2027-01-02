@@ -78,7 +78,7 @@ int main() {
     auto payload = mbytes::bytes::from_static("abc"sv);
     mbytes::buffer_chain frame;
     if (!mbytes::write_be<std::uint16_t>(frame, 3)) return 1;
-    frame.append(std::move(payload));
+    if (!mbytes::write_bytes(frame, payload)) return 1;
     if (!mbytes::write_be<std::uint8_t>(frame, 0)) return 1;
 
     auto input = mbytes::make_cursor(frame);
@@ -264,6 +264,68 @@ auto input = mbytes::from_chunks(packets, [](const Packet& pkt) {
 });
 ```
 
+### Partial transfers and lookahead
+
+Use partial operations when a caller can resume after a short transfer.
+Each returns the number of bytes actually consumed or published. A zero
+request returns zero. Keep the input and output storage disjoint.
+
+| Operation | Effect |
+| --- | --- |
+| `read_at_most(input, dst)` | Copy from any `byte_input` until the destination fills or input ends. Leave the rest of `dst` untouched. |
+| `skip_at_most(input, n)` | Consume up to `n` bytes across chunks. |
+| `skip_while(input, pred)` | Consume the longest prefix of bytes accepted by `pred(std::byte)`. Leave the first rejected byte unread. |
+| `write_at_most(sink, src)` | Fill successive windows until all bytes are written, no space is available, or a commit fails. Resume with `src.subspan(written)`. |
+
+Wrap a position in `counting_input in(cursor)` to track `in.consumed()`
+from that position. The wrapper stores its input by value. Copies of a
+forward cursor keep independent counts. Move a single-pass input into the
+wrapper to continue consuming it there.
+
+`can_advance(input, n)` tests availability on a sized or forward cursor.
+`peek_exact(input, scratch)` returns an optional contiguous span as long as
+`scratch`. It borrows the current chunk when the prefix fits and otherwise
+copies the prefix into the supplied scratch space. Keep both sources alive
+and disjoint. Short input leaves scratch untouched. Both operations also
+accept `reader_ref` and preserve the read position.
+
+### Scanning and retaining a frame
+
+`take_until` finds the first complete delimiter across chunks, consumes it
+and returns a borrowed view of the preceding bytes. It accepts a `char`,
+`std::byte`, `std::string_view` or `byte_span`. An empty or missing delimiter
+returns `std::nullopt` and leaves the input unchanged. A delimiter at the
+current position yields a successful empty view.
+
+`take_while` returns the longest matching prefix as a view, which may be
+empty. Both operations require a forward cursor. Call `retain(view)` when
+the bytes need to outlive the input.
+
+```cpp
+import std;
+import mbytes;
+
+int main() {
+    using namespace std::literals;
+    std::array parts{"GET /items\r"sv, "\nnext"sv};
+    mbytes::counting_input input(mbytes::from_chunks(parts));
+    auto line = mbytes::take_until(input, "\r\n"sv);
+    if (!line) return 1;
+    auto method = mbytes::take_while(*line, [](std::byte b) {
+        return b != std::byte{' '};
+    });
+    auto saved = mbytes::retain(method);
+    return saved.size() == 3 && input.consumed() == 12 ? 0 : 1;
+}
+```
+
+`retain(cursor)` returns a `buffer_chain` holding the remaining bytes of a
+forward cursor and preserves its position. Cursors over `bytes` and
+`buffer_chain` share immutable slices. Keep the original descriptors stable
+until the borrow ends. Spans, mutable storage and ordinary `from_chunks`
+projections supply borrowed data, so retaining them copies the visible bytes.
+Any external resources backing shared slices must outlive those slices.
+
 ### Reading, Framing, and Type Erasure
 
 All exact readers operate atomically with respect to short input: if fewer bytes
@@ -316,6 +378,10 @@ Key traversal and output operations:
   - `compare(a, b)` lexicographically compares two `forward_byte_cursor` values
     (`std::strong_ordering`).
 - **Sinks, field writers, and streaming copies**:
+  - `write_bytes(sink, payload)` publishes an entire immutable `bytes` value
+    or returns `false` with the published length unchanged. A `buffer_chain`
+    shares the payload. A sink with only the basic protocol uses
+    `write_exact` to copy it. A `writer_ref` preserves the sink's behavior.
   - `write_exact(sink, byte_span)`, `write_be<T>(sink, value)`, and
     `write_le<T>(sink, value)` reserve contiguous space via `prepare(sink, n)`
     and publish it with `sink.commit(n)` in one step, working on any `byte_sink`
