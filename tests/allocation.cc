@@ -184,6 +184,31 @@ int main() {
   reserved_chain.pack(5);
   CHECK(calls == before && reserved_chain.segment_count() == 16);
 
+  buffer_chain input(buffer_growth{4, 4});
+  std::array<mutable_byte_span, 8> windows{};
+  before = calls;
+  CHECK(input.prepare_many(windows, 3) == 1 && calls == before + 1);
+  CHECK(input.commit(0));
+  for (int i = 0; i < 4; ++i)
+    input.append(literal);
+#ifdef __cpp_exceptions
+  fail_next = true;
+  try {
+    (void)input.prepare_many(windows);
+    CHECK(false);
+  } catch (const std::bad_alloc &) {
+    CHECK(input.size() == 12 && input.segment_count() == 4);
+  }
+#endif
+  CHECK(input.prepare_many(windows) == windows.size());
+  before = calls;
+  CHECK(input.commit(0) && input.prepare_many(windows) == windows.size());
+  for (auto part : windows)
+    std::ranges::fill(part, std::byte{5});
+  CHECK(input.commit(29) && calls == before);
+  CHECK(input.segment_count() == 12 && input.size() == 41);
+  CHECK(input.segments().back().size() == 1);
+
 #ifdef __cpp_exceptions
   fail_next = true;
   try {

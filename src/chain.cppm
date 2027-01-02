@@ -25,9 +25,21 @@ export class buffer_chain {
   buffer_growth growth_;
   std::size_t next_capacity_ = growth_.initial;
   std::pmr::memory_resource *resource_ = nullptr;
+  // The inline path is enabled only for an idle, extendible last segment.
   bool extend_ = false;
+  // A batch starts in tail_. Only scatter reads need more writable blocks.
+  std::unique_ptr<std::deque<bytes_mut>> spare_;
+  std::size_t pending_ = 0;
 
   bool can_extend() const noexcept;
+  void require_idle() const {
+    if (pending_)
+      invalid_buffer_range();
+  }
+  bytes_mut allocate_block(std::size_t minimum);
+  void use_block(bytes_mut block) noexcept;
+  std::size_t reserve_windows(std::size_t slots, std::size_t maximum);
+  void publish(std::size_t n) noexcept;
   bytes *data() noexcept {
     return (heap_.empty() ? local_.data() : heap_.data()) + head_;
   }
@@ -77,6 +89,24 @@ public:
       return tail_;
     return prepare_slow(minimum);
   }
+  // Emit only after storage and descriptors for the entire batch are ready.
+  template <class F>
+    requires std::is_nothrow_invocable_v<F &, std::size_t, mutable_byte_span>
+  [[nodiscard]] std::size_t prepare_many(std::size_t slots, std::size_t maximum,
+                                         F &&emit) & {
+    auto count = reserve_windows(slots, maximum);
+    auto left = pending_;
+    for (std::size_t i = 0; i < count; ++i) {
+      auto space = i ? (*spare_)[i - 1].writable_tail() : tail_;
+      auto n = std::min(space.size(), left);
+      std::invoke(emit, i, space.first(n));
+      left -= n;
+    }
+    return count;
+  }
+  [[nodiscard]] std::size_t
+  prepare_many(std::span<mutable_byte_span> out,
+               std::size_t maximum = std::numeric_limits<std::size_t>::max()) &;
   [[nodiscard]] bool commit(std::size_t n) & noexcept {
     if (extend_ && n < tail_.size() &&
         n <= std::numeric_limits<std::size_t>::max() - size_) {
@@ -94,6 +124,8 @@ public:
   void append(bytes part) { insert(std::move(part), false); }
   void prepend(bytes part) { insert(std::move(part), true); }
   [[nodiscard]] bool write_bytes(const bytes &payload) {
+    if (pending_)
+      return false;
     append(payload);
     return true;
   }

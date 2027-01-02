@@ -10,7 +10,7 @@ buffer chains, or a third-party transport's native descriptors.
 - `import mbytes;` provides the core ownership types, cursor/sink concepts, and
   parsing algorithms using only the C++ standard library.
 - `import mbytes.posix;` (on UNIX platforms) re-exports `mbytes` and adds
-  `fill_iov` for `writev` output and `iov_receiver` for `readv` and `recvmsg`.
+  `fill_iov` for `writev` output and `prepare_iov` for `readv` and `recvmsg`.
 - [`<mbytes/ffi.h>`](include/mbytes/ffi.h) lets C and other foreign callers
   keep a buffer, share immutable slices and return the original storage to C++.
   The core library provides the C symbols.
@@ -173,6 +173,27 @@ segments, leaving the payload and published length unchanged.
 - Discard borrowed windows, segment spans and cursors before modifying the
   chain, including calling `prepare` again. To retain a segment independently,
   copy its `bytes` handle.
+
+### Receiving into multiple windows
+
+Call `chain.prepare_many(windows, maximum)` with an array or span of
+`mutable_byte_span` values. It returns the number of entries filled, in
+write order. The array bounds the window count and the optional `maximum`
+bounds their combined length. The first window uses the current writable
+tail. Further blocks follow the chain's growth policy and memory resource.
+Use equal initial and limit values for fixed-size blocks.
+
+Fill the windows in order, then call `chain.commit(n)` with the actual byte
+count across all windows. The bytes appear after the existing data in the
+same chain. A short read leaves the unwritten suffix and later blocks
+available for reuse. `commit(0)` releases the reservation and publishes
+nothing. An excessive count returns `false` and leaves the batch pending.
+
+A chain accepts one outstanding batch. Empty output, a zero byte budget
+or a pending batch returns zero windows. Until completion, `prepare` and
+`writable_tail` return empty spans. Finish the batch before changing the
+chain's segments, including splitting, packing or joining chains. Keep the
+chain and descriptors alive until the transport stops using them.
 
 ### Joining chains
 
@@ -449,10 +470,10 @@ until the asynchronous completion callback fires) and treat the resulting
 
 ### Vectored POSIX receive
 
-Keep an `iov_receiver` across reads to reuse the unused suffix of the last
-block and any blocks the read did not touch. The default block size is
-16 KiB. The constructor accepts a block size, optionally preceded by a
-memory resource that must outlive every returned slice.
+Use `prepare_iov` to write directly into a chain that may already contain
+an incomplete frame. The adapter fills the caller's descriptors and returns
+the entry count and total byte budget. This example returns the number of
+bytes appended, zero on EOF, or an empty optional on failure.
 
 ```cpp
 #include <sys/uio.h>
@@ -460,33 +481,27 @@ memory resource that must outlive every returned slice.
 import std;
 import mbytes.posix;
 
-std::optional<mbytes::buffer_chain> receive_once(
-    int fd, mbytes::iov_receiver& receiver) {
-    std::array<iovec, 4> vec{};
-    auto batch = receiver.prepare(vec, 65536);
+std::optional<std::size_t> receive_once(int fd, mbytes::buffer_chain& input) {
+    std::array<iovec, 16> vec{};
+    auto batch = mbytes::prepare_iov(input, vec, 65536);
     if (!batch.count) return std::nullopt;
     auto n = ::readv(fd, vec.data(), static_cast<int>(batch.count));
     if (n < 0) {
-        receiver.cancel();
+        (void)input.commit(0);
         return std::nullopt;
     }
-    return receiver.commit(static_cast<std::size_t>(n));
+    auto received = static_cast<std::size_t>(n);
+    if (!input.commit(received)) return std::nullopt;
+    return received;
 }
 ```
 
-The array bounds the descriptor count and the optional second argument
-bounds the total bytes offered. Use an array within the platform's I/O
-vector limit. A zero block size, zero budget, empty array or outstanding
-read produces an empty batch. `commit(n)` publishes the first `n` bytes
-as an owning chain. A zero count returns a valid empty chain. An excessive
-count or missing reservation returns `std::nullopt` and preserves any
-pending batch. For `recvmsg`, pass only the number of bytes actually stored,
-even when the transport reports the full length of a truncated datagram.
-
-For asynchronous I/O, keep the receiver and descriptor array alive and
-unchanged until the operation completes. Call `commit` or `cancel` only
-after the transport has stopped writing. Each receiver supports one
-outstanding reservation.
+Use an array within the platform's I/O vector limit. For `recvmsg`, commit
+only the number of bytes actually stored, even when the transport reports
+the full length of a truncated datagram. For asynchronous I/O, wait for
+completion before committing or releasing the reservation. Parse the
+published bytes with `make_cursor(input)` and use `split_to` to extract
+complete frames.
 
 ---
 

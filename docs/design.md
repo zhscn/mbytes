@@ -361,14 +361,26 @@ This trades copying small fields for fewer descriptors in the next send.
 
 ### Receiving into disjoint windows
 
-`iov_receiver::prepare` advertises writable blocks in order and reserves
-enough chain descriptors for the entire batch before I/O starts. A short
-read can end in the middle of a block. At completion, `commit(n)` splits
-that block at the initialized length, publishes the prefix as immutable
-`bytes`, and keeps the disjoint suffix for the next read. Unused blocks
-stay queued. The returned chain owns its ranges independently of the
-receiver. Allocation happens during preparation so publishing a completed
-read cannot fail for lack of descriptor space.
+`buffer_chain::prepare_many` starts with the same tail used by contiguous
+writes. If the request spans more blocks, the chain creates a queue of
+exclusive writable blocks on demand. It reserves every required segment
+descriptor before exposing the windows. The first window may extend the
+last committed segment. Each later window needs its own descriptor.
+
+A nonzero pending byte count temporarily disables the inline path for
+contiguous writes. `commit(n)` checks the total count before publishing
+any bytes, then uses the ordinary segment publication logic for each
+window in sequence. Each full window promotes the next queued block to
+the tail. A partial window keeps its unused suffix writable. Completion
+requires no allocation. Moving a chain transfers its pending reservation.
+A full nonempty `split_to` transfers the unused blocks along with the
+write window, while a partial split leaves them in the source.
+
+The overload `prepare_many(slots, maximum, emit)` calls a nonthrowing
+`emit(index, window)` once per window. The callback must only project
+descriptors and leave the chain unchanged. `mbytes.posix` uses this to
+fill the caller's `iovec` array directly. The adapter applies platform limits
+and reports the batch size. The chain owns all storage and tracks completion.
 
 ### Why `try_extend` Checks Control-Block Identity
 
@@ -405,7 +417,7 @@ implementation units import only the partitions they depend on:
 | [`src/chain.cppm`](../src/chain.cppm) | Interface (`mbytes:chain`) | `buffer_chain`, `cursor`, `make_cursor`, `retain`, `write_at_most` | `std`, `:span`, `:buffer`, `:protocol` |
 | [`src/buffer.cc`](../src/buffer.cc) | Impl (`mbytes:buffer.impl`) | Allocation layouts, slicing, splitting, freezing | `std`, `:span`, `:buffer` |
 | [`src/chain.cc`](../src/chain.cc) | Impl (`mbytes:chain.impl`) | Chain growth, splitting, coalescing, `cursor` stepping | `std`, `:span`, `:buffer`, `:protocol`, `:chain` |
-| [`src/posix.cppm`](../src/posix.cppm) | Interface (`mbytes.posix`) | Re-exports `mbytes` and provides `iov_batch`, `fill_iov` and `iov_receiver` | `std`, `mbytes` |
+| [`src/posix.cppm`](../src/posix.cppm) | Interface (`mbytes.posix`) | Re-exports `mbytes` and provides `iov_batch`, `fill_iov` and `prepare_iov` | `std`, `mbytes` |
 
 ### Rebuild Isolation and Name Lookup (ADL)
 

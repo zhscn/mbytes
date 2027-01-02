@@ -31,68 +31,20 @@ fill_iov(C input, std::span<iovec> out) noexcept(noexcept(input.chunk()) &&
   return result;
 }
 
-// One outstanding read owns the advertised windows until commit or cancel.
-// The caller keeps the iovec array alive through I/O completion.
-export class iov_receiver {
-  std::deque<bytes_mut> blocks_;
-  buffer_chain ready_;
-  std::size_t block_size_;
-  std::pmr::memory_resource *resource_ = nullptr;
-  std::size_t pending_ = 0;
-
-public:
-  explicit iov_receiver(std::size_t block_size = 16 * 1024)
-      : block_size_(block_size) {}
-  explicit iov_receiver(std::pmr::memory_resource &resource,
-                        std::size_t block_size = 16 * 1024)
-      : ready_(resource), block_size_(block_size), resource_(&resource) {}
-  iov_receiver(const iov_receiver &) = delete;
-  iov_receiver &operator=(const iov_receiver &) = delete;
-
-  [[nodiscard]] iov_batch prepare(std::span<iovec> out,
-                                  std::size_t maximum = SSIZE_MAX) & {
-    if (pending_ || !block_size_)
-      return {};
+// Project the chain's writable windows directly into the caller's array.
+export [[nodiscard]] inline iov_batch
+prepare_iov(buffer_chain &chain, std::span<iovec> out,
+            std::size_t maximum = SSIZE_MAX) {
 #ifdef IOV_MAX
-    out = out.first(std::min<std::size_t>(out.size(), IOV_MAX));
+  out = out.first(std::min<std::size_t>(out.size(), IOV_MAX));
 #endif
-    maximum = std::min<std::size_t>(maximum, SSIZE_MAX);
-    iov_batch batch{};
-    while (batch.count < out.size() && batch.size < maximum) {
-      if (batch.count == blocks_.size())
-        blocks_.push_back(resource_
-                              ? bytes_mut::allocate(block_size_, *resource_)
-                              : bytes_mut::allocate(block_size_));
-      auto space = blocks_[batch.count].writable_tail();
-      auto n = std::min(space.size(), maximum - batch.size);
-      out[batch.count++] = {space.data(), n};
-      batch.size += n;
-    }
-    // Reserve every possible descriptor before the kernel consumes input.
-    ready_.reserve_segments(batch.count);
-    pending_ = batch.size;
-    return batch;
-  }
-
-  void cancel() noexcept { pending_ = 0; }
-
-  [[nodiscard]] std::optional<buffer_chain> commit(std::size_t n) & noexcept {
-    if (!pending_ || n > pending_)
-      return std::nullopt;
-    pending_ = 0;
-    while (n) {
-      auto &block = blocks_.front();
-      auto used = std::min(n, block.capacity());
-      (void)block.commit(used);
-      auto suffix = block.split_off(used);
-      ready_.append(std::move(block).freeze());
-      if (suffix.capacity())
-        block = std::move(suffix);
-      else
-        blocks_.pop_front();
-      n -= used;
-    }
-    return std::move(ready_);
-  }
-};
+  iov_batch batch{};
+  batch.count =
+      chain.prepare_many(out.size(), std::min<std::size_t>(maximum, SSIZE_MAX),
+                         [&](std::size_t i, mutable_byte_span space) noexcept {
+                           out[i] = {space.data(), space.size()};
+                           batch.size += space.size();
+                         });
+  return batch;
+}
 } // namespace mbytes

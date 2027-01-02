@@ -427,6 +427,65 @@ void chain_growth() {
   CHECK(compare(make_cursor(copied), make_cursor(text)) == 0);
 }
 
+void scatter_writes() {
+  std::array<mutable_byte_span, 5> windows{};
+  auto payload = raw("abcdefghijklmnop");
+  for (std::size_t n = 0; n <= payload.size(); ++n) {
+    buffer_chain input(buffer_growth{4, 4});
+    CHECK(write_exact(input, raw("hi")));
+    auto saved = input.segments().front();
+    auto *tail = input.writable_tail().data();
+    CHECK(!input.prepare_many({}) && !input.prepare_many(windows, 0));
+    CHECK(input.prepare_many(windows, payload.size()) == 5);
+    CHECK(windows[0].data() == tail && windows[0].size() == 2);
+    CHECK(windows[1].size() == 4 && windows[4].size() == 2);
+    CHECK(input.size() == 2 && input.segment_count() == 1);
+    CHECK(input.prepare(1).empty() && input.writable_tail().empty());
+    CHECK(!write_bytes(input, saved) && !write_be<std::uint8_t>(input, 7));
+    CHECK(!input.prepare_many(windows, 1));
+    CHECK(!input.commit(payload.size() + 1) && input.size() == 2);
+    std::size_t written = 0;
+    for (auto window : windows) {
+      auto used = std::min(window.size(), n - written);
+      std::ranges::copy(payload.subspan(written, used), window.begin());
+      written += used;
+    }
+    CHECK(input.commit(n) && input.size() == 2 + n);
+    CHECK(input.segment_count() == (2 + n + 3) / 4);
+    CHECK(saved.size() == 2 && std::ranges::equal(saved.view(), raw("hi")));
+    auto *unused = windows[(n + 2) / 4].data() + (n < 2 ? n : (n - 2) % 4);
+    CHECK(input.writable_tail().data() == unused);
+    CHECK(input.prepare_many(windows, 1) == 1);
+    CHECK(windows[0].data() == unused && windows[0].size() == 1);
+    CHECK(!input.commit(2) && input.commit(0));
+    CHECK(write_exact(input, raw("!")));
+    cursor check(input);
+    CHECK(check.read_be<std::uint16_t>() == 0x6869);
+    auto body = take_prefix(check, n);
+    CHECK(body && compare(*body, make_cursor(payload.first(n))) == 0);
+    CHECK(compare(check, make_cursor(raw("!"))) == 0);
+  }
+
+  buffer_chain chain(buffer_growth{2, 7});
+  CHECK(chain.prepare_many(windows) == 5);
+  CHECK(windows[0].size() == 2 && windows[1].size() == 4 &&
+        windows[2].size() == 7 && windows[4].size() == 7);
+  auto *second = windows[1].data();
+  buffer_chain moved(std::move(chain));
+  CHECK(chain.empty() && chain.prepare(1).size() == 2);
+  CHECK(moved.commit(0));
+  CHECK(write_exact(moved, raw("ab")) &&
+        moved.writable_tail().data() == second);
+  moved.append(bytes::copy(raw("/")));
+  CHECK(moved.prepare_many(windows, 5) == 2 && windows[0].data() == second);
+  std::ranges::fill(windows[0], byte{'c'});
+  windows[1][0] = byte{'d'};
+  chain = std::move(moved);
+  CHECK(chain.commit(5));
+  CHECK(compare(make_cursor(chain), make_cursor(raw("ab/ccccd"))) == 0);
+  CHECK(chain.segments()[2].data() == second);
+}
+
 void queue_churn() {
   auto block = bytes::copy(raw("0123456789abcdef"));
   for (std::size_t width : {2, 4, 5, 31, 512}) {
@@ -723,6 +782,16 @@ void bounds() {
   });
   invalid([&] { (void)chain.prepare(huge); });
   CHECK(chain.size() == 4 && chain.segment_count() == 1);
+  std::array<mutable_byte_span, 2> windows{};
+  CHECK(chain.prepare_many(windows) == 2);
+  invalid([&] { chain.append(b); });
+  invalid([&] { chain.prepend(b); });
+  invalid([&] { (void)chain.split_to(1); });
+  invalid([&] { chain.pack(10); });
+  invalid([&] { chain.reserve_segments(10); });
+  buffer_chain dst;
+  invalid([&] { dst.append(std::move(chain)); });
+  CHECK(dst.empty() && chain.commit(0) && chain.size() == 4);
 }
 #endif
 } // namespace
@@ -741,6 +810,7 @@ int main() {
   chain_insertion_storage();
   chain_writes();
   chain_growth();
+  scatter_writes();
   growth_policy();
   queue_churn();
   packing();
