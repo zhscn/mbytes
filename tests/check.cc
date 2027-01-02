@@ -427,6 +427,82 @@ void chain_growth() {
   CHECK(compare(make_cursor(copied), make_cursor(text)) == 0);
 }
 
+void queue_churn() {
+  auto block = bytes::copy(raw("0123456789abcdef"));
+  for (std::size_t width : {2, 4, 5, 31, 512}) {
+    buffer_chain queue;
+    for (std::size_t i = 0; i < width; ++i)
+      queue.append(block.slice(i % 16, 1));
+    for (std::size_t i = 0; i < 4 * width; ++i) {
+      auto first = queue.split_to(1);
+      CHECK(first.segments()[0].data() == block.data() + i % 16);
+      if (i % 3 == 0) {
+        queue.prepend(std::move(first));
+        first = queue.split_to(1);
+        CHECK(first.segments()[0].data() == block.data() + i % 16);
+      }
+      queue.append(block.slice((i + width) % 16, 1));
+      CHECK(queue.size() == width && queue.segment_count() == width);
+      CHECK(queue.segments()[0].data() == block.data() + (i + 1) % 16);
+    }
+    auto prefix = queue.split_to(width / 2);
+    buffer_chain moved;
+    moved.append(std::move(queue));
+    moved.prepend(prefix);
+    for (std::size_t i = 0; i < width; ++i)
+      CHECK(moved.segments()[i].data() == block.data() + (4 * width + i) % 16);
+  }
+}
+
+void growth_policy() {
+  std::pmr::monotonic_buffer_resource resource;
+  buffer_chain out(resource, {.initial = 3, .limit = 7});
+  for (std::size_t expected : {3, 6, 7, 7, 19, 7}) {
+    auto space = out.prepare(expected == 19 ? expected : 1);
+    CHECK(space.size() == expected);
+    std::ranges::fill(space, byte{1});
+    CHECK(out.commit(space.size()));
+  }
+  auto first = out.split_to(3);
+  CHECK(first.prepare(1).size() == 3);
+  auto all = out.split_to(out.size());
+  CHECK(all.prepare(1).size() == 7 && out.prepare(1).size() == 3);
+  buffer_chain fixed(buffer_growth{5, 5});
+  fixed.append(std::move(all));
+  CHECK(fixed.prepare(1).size() == 5 && all.prepare(1).size() == 3);
+}
+
+void packing() {
+  buffer_chain chain;
+  auto large = bytes::copy(raw("payload"));
+  chain.append(large);
+  chain.append(bytes::copy(raw("a")));
+  chain.append(bytes::copy(raw("bc")));
+  chain.append(large);
+  chain.append(bytes::copy(raw("de")));
+  CHECK(write_exact(chain, raw("f")));
+  auto *spare = chain.writable_tail().data();
+  auto snapshot = chain.segments()[1];
+  chain.pack(2);
+  CHECK(chain.segment_count() == 6);
+  chain.pack(3);
+  CHECK(chain.segment_count() == 4 && chain.size() == 20);
+  CHECK(chain.segments()[0].data() == large.data());
+  CHECK(chain.segments()[2].data() == large.data());
+  CHECK(std::ranges::equal(snapshot.view(), raw("a")));
+  CHECK(chain.prepare(1).data() == spare && write_exact(chain, raw("!")));
+  CHECK(chain.segment_count() == 5);
+  CHECK(compare(make_cursor(chain),
+                make_cursor(raw("payloadabcpayloaddef!"))) == 0);
+  chain.pack(4);
+  CHECK(chain.segment_count() == 4);
+  buffer_chain same;
+  same.append(large.slice(0, 3));
+  same.append(large.slice(3, 4));
+  same.pack(7);
+  CHECK(same.segment_count() == 1 && same.segments()[0].data() == large.data());
+}
+
 struct tracking_resource : std::pmr::memory_resource {
   void *live = nullptr;
   std::size_t capacity = 0, alignment = 0;
@@ -627,6 +703,8 @@ void failed_projection() {
 }
 
 void bounds() {
+  invalid([] { (void)buffer_chain(buffer_growth{0, 1}); });
+  invalid([] { (void)buffer_chain(buffer_growth{2, 1}); });
   const auto huge = std::numeric_limits<std::size_t>::max();
   auto b = bytes::copy(raw("abcd"));
   invalid([&] { (void)b.slice(2, huge); });
@@ -663,6 +741,9 @@ int main() {
   chain_insertion_storage();
   chain_writes();
   chain_growth();
+  growth_policy();
+  queue_churn();
+  packing();
   parsing();
   concurrent_receives();
   in_flight();

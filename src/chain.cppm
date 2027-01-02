@@ -6,35 +6,57 @@ import :buffer;
 import :protocol;
 
 namespace mbytes {
+export struct buffer_growth {
+  std::size_t initial = 512;
+  std::size_t limit = 128 * 1024;
+};
+
 export class buffer_chain {
   static constexpr std::size_t inline_count = 4;
-  static constexpr std::size_t initial_capacity = 512;
   std::array<bytes, inline_count> local_;
   std::vector<bytes> heap_;
+  std::size_t head_ = 0;
   std::size_t count_ = 0;
   std::size_t size_ = 0;
   // Only the uncommitted suffix is writable. Published segments hold their
   // own references, so a split can release a full block independently.
   mutable_byte_span tail_;
   owner_ref tail_owner_;
-  std::size_t next_capacity_ = initial_capacity;
+  buffer_growth growth_;
+  std::size_t next_capacity_ = growth_.initial;
   std::pmr::memory_resource *resource_ = nullptr;
+  bool extend_ = false;
 
   bool can_extend() const noexcept;
-  bool has_descriptor() const noexcept {
-    return count_ < (heap_.empty() ? inline_count : heap_.size());
+  bytes *data() noexcept {
+    return (heap_.empty() ? local_.data() : heap_.data()) + head_;
   }
+  bool has_descriptor() const noexcept {
+    return head_ + count_ < (heap_.empty() ? inline_count : heap_.size());
+  }
+  mutable_byte_span prepare_slow(std::size_t minimum);
+  bool commit_slow(std::size_t n) noexcept;
   bytes *grow(std::size_t n);
   bytes *make_gap(std::size_t count, std::size_t size, bool front);
   void insert(bytes part, bool front);
   void insert(const buffer_chain &parts, bool front);
   void insert(buffer_chain &&parts, bool front);
+  static bytes join(std::span<const bytes> parts, std::size_t size,
+                    std::pmr::memory_resource *resource);
   bytes coalesce_impl(std::pmr::memory_resource *resource) const;
 
 public:
   buffer_chain() = default;
+  explicit buffer_chain(buffer_growth growth) : growth_(growth) {
+    if (!growth.initial || growth.initial > growth.limit)
+      invalid_buffer_range();
+  }
   explicit buffer_chain(std::pmr::memory_resource &resource) noexcept
       : resource_(&resource) {}
+  buffer_chain(std::pmr::memory_resource &resource, buffer_growth growth)
+      : buffer_chain(growth) {
+    resource_ = &resource;
+  }
   buffer_chain(const buffer_chain &) = delete;
   buffer_chain &operator=(const buffer_chain &) = delete;
   buffer_chain(buffer_chain &&other) noexcept;
@@ -42,15 +64,32 @@ public:
 
   std::span<const bytes> segments() const && = delete;
   std::span<const bytes> segments() const & noexcept {
-    return {heap_.empty() ? local_.data() : heap_.data(), count_};
+    return {(heap_.empty() ? local_.data() : heap_.data()) + head_, count_};
   }
   std::size_t segment_count() const noexcept { return count_; }
   std::size_t size() const noexcept { return size_; }
   bool empty() const noexcept { return size_ == 0; }
 
   [[nodiscard]] mutable_byte_span writable_tail() & noexcept;
-  [[nodiscard]] mutable_byte_span prepare(std::size_t minimum) &;
-  [[nodiscard]] bool commit(std::size_t n) & noexcept;
+  [[nodiscard]] mutable_byte_span prepare(std::size_t minimum) & {
+    if (extend_ && minimum <= tail_.size() &&
+        tail_.size() <= std::numeric_limits<std::size_t>::max() - size_)
+      return tail_;
+    return prepare_slow(minimum);
+  }
+  [[nodiscard]] bool commit(std::size_t n) & noexcept {
+    if (extend_ && n < tail_.size() &&
+        n <= std::numeric_limits<std::size_t>::max() - size_) {
+      auto &last = data()[count_ - 1];
+      last.view_ = {last.data(), last.size() + n};
+      tail_ = tail_.subspan(n);
+      size_ += n;
+      return true;
+    }
+    return commit_slow(n);
+  }
+  void reserve_segments(std::size_t n);
+  void pack(std::size_t limit);
 
   void append(bytes part) { insert(std::move(part), false); }
   void prepend(bytes part) { insert(std::move(part), true); }
@@ -85,7 +124,7 @@ export class cursor {
   std::span<const bytes> parts_;
   std::size_t remaining_ = 0;
 
-  void next() noexcept;
+  bool advance_slow(std::size_t n) noexcept;
 
 public:
   explicit cursor(byte_span input) noexcept
@@ -113,7 +152,14 @@ public:
     auto &part = parts_.front();
     return part.slice(part.size() - chunk_.size(), n);
   }
-  [[nodiscard]] bool advance(std::size_t n) noexcept;
+  [[nodiscard]] bool advance(std::size_t n) noexcept {
+    if (n < chunk_.size()) {
+      chunk_ = chunk_.subspan(n);
+      remaining_ -= n;
+      return true;
+    }
+    return advance_slow(n);
+  }
   [[nodiscard]] bool read_exact(mutable_byte_span out) noexcept;
 
   template <integer T> std::optional<T> read_be() noexcept {

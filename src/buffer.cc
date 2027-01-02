@@ -175,13 +175,6 @@ bytes_mut bytes_mut::allocate(std::size_t capacity,
   return {{base, capacity}, 0, owner_ref(block)};
 }
 
-bool bytes_mut::commit(std::size_t n) noexcept {
-  if (n > capacity() - size_)
-    return false;
-  size_ += n;
-  return true;
-}
-
 bool bytes_mut::append(byte_span input) noexcept {
   if (input.size() > capacity() - size_)
     return false;

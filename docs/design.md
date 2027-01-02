@@ -89,6 +89,16 @@ their source cannot cheaply provide:
   visits at most the fragments needed for `out.size()` rather than scanning to
   the end of a potentially long chain.
 
+### Integer fields
+
+When an integer fits in the current chunk, the decoder copies its fixed
+width directly into a local integer and advances the cursor. This also
+works at unaligned addresses. A field crossing a chunk boundary goes
+through `read_exact` to preserve the short-input guarantee. A `reader_ref`
+uses a single dispatch to the underlying exact reader. The encoder reserves
+the entire field and commits it once. On little- and big-endian targets,
+the wire order determines at compile time whether the bytes need reversing.
+
 ### Scanning across chunk boundaries
 
 `read_at_most`, `skip_at_most` and `skip_while` consume only the current
@@ -275,14 +285,19 @@ Wire order  [ A:header ] [ B:payload ] [ A:trailer ]
 
 `prepare(minimum)` reserves both a contiguous window and any descriptor
 needed to publish it. It first tries the current block. New blocks start
-at 512 bytes and normally double up to 128 KiB. A larger contiguous
-request gets at least its requested size. Streaming copies use
+at `buffer_growth::initial` (512 bytes by default) and double up to
+`buffer_growth::limit` (128 KiB by default). The limit bounds speculative
+growth. A larger contiguous request gets at least its requested size.
+Streaming copies use
 `prepare(1)` to fill the remaining space before growing. Existing payloads
 stay at their original addresses.
 
 `commit(n)` extends the last descriptor only when it shares the write
-block and ends at the start of the window. This updates the length in the
-chain while preserving the lengths of previously copied handles.
+block and ends at the start of the window. The chain caches this condition
+and checks it again after attaching or replacing segments. Taking a prefix
+leaves the last segment's end unchanged. Successive commits update the
+descriptor length and total size immediately while preserving the lengths
+of previously copied handles.
 Consecutive fields in the same segment incur no per-field reference count
 updates. After an external attachment, the next write starts a new segment
 in the reserved descriptor. The write window releases its reference when
@@ -293,7 +308,8 @@ the block fills, so a split can transfer the last owner of a full block.
 A partial `split_to(n)` keeps the writable suffix in the source. Taking all
 non-empty content moves the entire chain, including its write window.
 Splitting off zero bytes leaves the source unchanged. Both results use the
-same memory resource for future payload allocations. The descriptor vector
+same growth policy and memory resource for future payload allocations.
+The descriptor vector
 uses its own standard allocator. An explicit `coalesce(resource)` selects
 the destination of that copy alone.
 
@@ -313,8 +329,17 @@ the destination of that copy alone.
 
 ### Moving or sharing a sequence of segments
 
+Repeatedly shifting the unread suffix on each split would make draining a
+queue of single-segment frames quadratic. A split moves only the extracted
+descriptors and advances the index of the first live slot. The live range
+remains contiguous. When an append runs out of slots, the vector compacts
+if the consumed prefix is at least as large as the live range. Otherwise
+it can grow at the back. Inline storage can compact on any such append
+because it holds at most four descriptors.
+
 Inserting a chain reserves room for all incoming descriptors in one step.
-Prepending shifts the old descriptors once and fills the gap in source order.
+Prepending reuses vacant leading slots when the whole prefix fits. Otherwise
+it opens a gap at the front and fills it in source order.
 If the length check or allocation fails, both chains retain their original
 segments. Moving a heap-backed sequence into an empty destination can transfer
 the descriptor vector directly.
@@ -323,7 +348,27 @@ An lvalue source keeps its descriptors and shares their immutable ranges.
 A non-empty rvalue source transfers the descriptors and releases its unused
 write window. This lets the destination reuse its own write block for a
 trailer and prevents the emptied source from pinning the transferred data.
-Each chain keeps its selected resource for future allocations.
+Each chain keeps its selected growth policy and resource for future allocations.
+
+### Packing for a descriptor budget
+
+`pack(limit)` scans in wire order and groups as many consecutive whole
+segments as fit in the byte limit. A group of two or more uses the same
+adjacency check as `coalesce` and allocates a copy only if needed. The chain
+stages the new descriptors before replacing the original sequence, so
+allocation failure leaves the old segments and writable suffix available.
+This trades copying small fields for fewer descriptors in the next send.
+
+### Receiving into disjoint windows
+
+`iov_receiver::prepare` advertises writable blocks in order and reserves
+enough chain descriptors for the entire batch before I/O starts. A short
+read can end in the middle of a block. At completion, `commit(n)` splits
+that block at the initialized length, publishes the prefix as immutable
+`bytes`, and keeps the disjoint suffix for the next read. Unused blocks
+stay queued. The returned chain owns its ranges independently of the
+receiver. Allocation happens during preparation so publishing a completed
+read cannot fail for lack of descriptor space.
 
 ### Why `try_extend` Checks Control-Block Identity
 
@@ -360,7 +405,7 @@ implementation units import only the partitions they depend on:
 | [`src/chain.cppm`](../src/chain.cppm) | Interface (`mbytes:chain`) | `buffer_chain`, `cursor`, `make_cursor`, `retain`, `write_at_most` | `std`, `:span`, `:buffer`, `:protocol` |
 | [`src/buffer.cc`](../src/buffer.cc) | Impl (`mbytes:buffer.impl`) | Allocation layouts, slicing, splitting, freezing | `std`, `:span`, `:buffer` |
 | [`src/chain.cc`](../src/chain.cc) | Impl (`mbytes:chain.impl`) | Chain growth, splitting, coalescing, `cursor` stepping | `std`, `:span`, `:buffer`, `:protocol`, `:chain` |
-| [`src/posix.cppm`](../src/posix.cppm) | Interface (`mbytes.posix`) | Re-exports `mbytes`; provides `iov_batch` and `fill_iov` (`<sys/uio.h>` in GMF) | `std`, `mbytes` |
+| [`src/posix.cppm`](../src/posix.cppm) | Interface (`mbytes.posix`) | Re-exports `mbytes` and provides `iov_batch`, `fill_iov` and `iov_receiver` | `std`, `mbytes` |
 
 ### Rebuild Isolation and Name Lookup (ADL)
 

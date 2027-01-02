@@ -457,6 +457,26 @@ void encoding() {
   std::array<byte, 1> tail{};
   CHECK(read_exact(in, tail) && tail[0] == byte{'z'} && in.chunk().empty());
 }
+
+template <class T> void integer_paths(T value, std::string_view big) {
+  CHECK(big.size() == sizeof(T));
+  std::string little(big.rbegin(), big.rend());
+  auto out = bytes_mut::allocate(1 + 2 * sizeof(T));
+  CHECK(write_be<std::uint8_t>(out, 0));
+  CHECK(write_be(out, value) && write_le(out, value));
+  auto data = out.view().subspan(1);
+  CHECK(std::ranges::equal(data.first(sizeof(T)), as_byte_span(big)));
+  CHECK(std::ranges::equal(data.last(sizeof(T)), as_byte_span(little)));
+  for (std::size_t cut = 0; cut <= data.size(); ++cut) {
+    std::array parts{byte_span(data.first(cut)), byte_span(data.subspan(cut))};
+    auto in = from_chunks(parts);
+    auto erased = in;
+    reader_ref reader(erased);
+    CHECK(read_be<T>(in) == value && read_le<T>(in) == value);
+    CHECK(read_be<T>(reader) == value && read_le<T>(reader) == value);
+    CHECK(in.chunk().empty() && reader.chunk().empty());
+  }
+}
 } // namespace
 
 int main() {
@@ -470,4 +490,8 @@ int main() {
   stream_input();
   reserve_field();
   encoding();
+  integer_paths<std::uint16_t>(0x80ff, "\x80\xff"sv);
+  integer_paths<std::uint32_t>(0x80010203, "\x80\x01\x02\x03"sv);
+  integer_paths<std::uint64_t>(0x8001020304050607ULL,
+                               "\x80\x01\x02\x03\x04\x05\x06\x07"sv);
 }

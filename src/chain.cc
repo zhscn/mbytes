@@ -9,22 +9,27 @@ import :chain;
 namespace mbytes {
 buffer_chain::buffer_chain(buffer_chain &&other) noexcept
     : local_(std::move(other.local_)), heap_(std::move(other.heap_)),
+      head_(std::exchange(other.head_, 0)),
       count_(std::exchange(other.count_, 0)),
       size_(std::exchange(other.size_, 0)),
       tail_(std::exchange(other.tail_, {})),
-      tail_owner_(std::move(other.tail_owner_)),
-      next_capacity_(std::exchange(other.next_capacity_, initial_capacity)),
-      resource_(other.resource_) {}
+      tail_owner_(std::move(other.tail_owner_)), growth_(other.growth_),
+      next_capacity_(std::exchange(other.next_capacity_, growth_.initial)),
+      resource_(other.resource_), extend_(std::exchange(other.extend_, false)) {
+}
 
 buffer_chain &buffer_chain::operator=(buffer_chain &&other) noexcept {
   if (this != &other) {
     local_ = std::move(other.local_);
     heap_ = std::move(other.heap_);
+    head_ = std::exchange(other.head_, 0);
     count_ = std::exchange(other.count_, 0);
     size_ = std::exchange(other.size_, 0);
     tail_ = std::exchange(other.tail_, {});
     tail_owner_ = std::move(other.tail_owner_);
-    next_capacity_ = std::exchange(other.next_capacity_, initial_capacity);
+    growth_ = other.growth_;
+    next_capacity_ = std::exchange(other.next_capacity_, growth_.initial);
+    extend_ = std::exchange(other.extend_, false);
     resource_ = other.resource_;
   }
   return *this;
@@ -41,13 +46,13 @@ bool buffer_chain::can_extend() const noexcept {
 }
 
 mutable_byte_span buffer_chain::writable_tail() & noexcept {
-  if (!has_descriptor() && !can_extend())
+  if (!extend_ && !has_descriptor())
     return {};
   return tail_.first(
       std::min(tail_.size(), std::numeric_limits<std::size_t>::max() - size_));
 }
 
-mutable_byte_span buffer_chain::prepare(std::size_t minimum) & {
+mutable_byte_span buffer_chain::prepare_slow(std::size_t minimum) {
   auto space = writable_tail();
   if (space.size() >= minimum)
     return space;
@@ -56,7 +61,6 @@ mutable_byte_span buffer_chain::prepare(std::size_t minimum) & {
 
   // Reserve the descriptor before publishing any part of a new segment.
   if (tail_.size() < minimum) {
-    constexpr std::size_t limit = 128 * 1024;
     auto capacity = std::max(next_capacity_, minimum);
     auto next = resource_ ? bytes_mut::allocate(capacity, *resource_)
                           : bytes_mut::allocate(capacity);
@@ -64,20 +68,22 @@ mutable_byte_span buffer_chain::prepare(std::size_t minimum) & {
       grow(count_ + 1);
     tail_ = next.writable_tail();
     tail_owner_ = std::move(next.owner_);
-    next_capacity_ = 2 * std::min(capacity, limit / 2);
+    extend_ = false;
+    next_capacity_ =
+        capacity > growth_.limit / 2 ? growth_.limit : capacity * 2;
   } else {
     grow(count_ + 1);
   }
   return writable_tail();
 }
 
-bool buffer_chain::commit(std::size_t n) & noexcept {
+bool buffer_chain::commit_slow(std::size_t n) noexcept {
   if (!n)
     return true;
   if (n > tail_.size() || n > std::numeric_limits<std::size_t>::max() - size_)
     return false;
-  auto *parts = heap_.empty() ? local_.data() : heap_.data();
-  if (can_extend()) {
+  auto *parts = data();
+  if (extend_) {
     auto &last = parts[count_ - 1];
     last.view_ = {last.data(), last.size() + n};
   } else {
@@ -87,6 +93,7 @@ bool buffer_chain::commit(std::size_t n) & noexcept {
     parts[count_++] = bytes(tail_.first(n), std::move(owner));
   }
   tail_ = tail_.subspan(n);
+  extend_ = !tail_.empty();
   if (tail_.empty()) {
     tail_ = {};
     tail_owner_ = {};
@@ -95,14 +102,32 @@ bool buffer_chain::commit(std::size_t n) & noexcept {
   return true;
 }
 
+void buffer_chain::reserve_segments(std::size_t n) {
+  if (n > count_)
+    grow(n);
+}
+
 bytes *buffer_chain::grow(std::size_t n) {
-  if (heap_.empty() && n <= inline_count)
-    return local_.data();
-  const bool promote = heap_.empty();
-  heap_.resize(n);
-  if (promote)
+  const bool local = heap_.empty();
+  const auto slots = local ? inline_count : heap_.size();
+  if (n <= slots - head_)
+    return data();
+
+  // Compact only after consuming a substantial prefix. A queue that pops
+  // one segment per append must not move the entire suffix on every append.
+  if (head_ && (local || head_ >= count_ || n > heap_.max_size() - head_)) {
+    if (n > slots)
+      heap_.resize(n);
+    auto *first = (local ? local_.data() : heap_.data()) + head_;
+    auto *dst = heap_.empty() ? local_.data() : heap_.data();
+    std::move(first, first + count_, dst);
+    head_ = 0;
+    return dst;
+  }
+  heap_.resize(head_ + n);
+  if (local)
     std::move(local_.begin(), local_.begin() + count_, heap_.begin());
-  return heap_.data();
+  return data();
 }
 
 // Each descriptor represents at least one byte. Checking the total length
@@ -110,6 +135,12 @@ bytes *buffer_chain::grow(std::size_t n) {
 bytes *buffer_chain::make_gap(std::size_t count, std::size_t size, bool front) {
   if (size > std::numeric_limits<std::size_t>::max() - size_)
     invalid_buffer_range();
+  if (front && head_ >= count) {
+    head_ -= count;
+    count_ += count;
+    size_ += size;
+    return data();
+  }
   auto *p = grow(count_ + count);
   if (front)
     std::move_backward(p, p + count_, p + count_ + count);
@@ -120,8 +151,10 @@ bytes *buffer_chain::make_gap(std::size_t count, std::size_t size, bool front) {
 }
 
 void buffer_chain::insert(bytes part, bool front) {
-  if (!part.empty())
-    *make_gap(1, part.size(), front) = std::move(part);
+  if (part.empty())
+    return;
+  *make_gap(1, part.size(), front) = std::move(part);
+  extend_ = can_extend();
 }
 
 void buffer_chain::insert(const buffer_chain &parts, bool front) {
@@ -132,6 +165,7 @@ void buffer_chain::insert(const buffer_chain &parts, bool front) {
   auto count = parts.count_;
   auto *gap = make_gap(count, parts.size_, front && this != &parts);
   std::copy_n(parts.segments().data(), count, gap);
+  extend_ = can_extend();
 }
 
 void buffer_chain::insert(buffer_chain &&parts, bool front) {
@@ -139,20 +173,23 @@ void buffer_chain::insert(buffer_chain &&parts, bool front) {
     return;
   if (empty() && !parts.heap_.empty()) {
     heap_ = std::move(parts.heap_);
+    head_ = parts.head_;
     count_ = parts.count_;
     size_ = parts.size_;
   } else {
     auto *gap = make_gap(parts.count_, parts.size_, front);
-    auto *src = parts.heap_.empty() ? parts.local_.data() : parts.heap_.data();
+    auto *src = parts.data();
     std::move(src, src + parts.count_, gap);
   }
+  extend_ = can_extend();
   // The destination keeps its write block even when it takes the vector.
   // Release the source's spare suffix so it cannot pin transferred payloads.
   parts.heap_.clear();
-  parts.count_ = parts.size_ = 0;
+  parts.head_ = parts.count_ = parts.size_ = 0;
+  parts.extend_ = false;
   parts.tail_ = {};
   parts.tail_owner_ = {};
-  parts.next_capacity_ = initial_capacity;
+  parts.next_capacity_ = parts.growth_.initial;
 }
 
 buffer_chain buffer_chain::split_to(std::size_t n) {
@@ -160,11 +197,11 @@ buffer_chain buffer_chain::split_to(std::size_t n) {
     invalid_buffer_range();
   if (n && n == size_)
     return std::move(*this);
-  buffer_chain prefix;
+  buffer_chain prefix(growth_);
   prefix.resource_ = resource_;
   if (!n)
     return prefix;
-  auto *p = heap_.empty() ? local_.data() : heap_.data();
+  auto *p = data();
   std::size_t whole = 0, left = n;
   while (p[whole].size() <= left)
     left -= p[whole++].size();
@@ -177,49 +214,80 @@ buffer_chain buffer_chain::split_to(std::size_t n) {
   prefix.size_ = n;
   prefix.count_ = whole + (left != 0);
 
-  if (whole) {
-    std::move(p + whole, p + count_, p);
-    count_ -= whole;
-    if (!heap_.empty())
-      heap_.resize(count_);
-  }
+  head_ += whole;
+  count_ -= whole;
   size_ -= n;
   return prefix;
+}
+
+// Stage replacements before publishing them. A failed allocation leaves
+// both the original segmentation and the current write window intact.
+void buffer_chain::pack(std::size_t limit) {
+  if (count_ < 2 || limit < 2)
+    return;
+  auto parts = segments();
+  buffer_chain packed;
+  for (std::size_t first = 0; first < parts.size();) {
+    auto n = parts[first].size();
+    auto end = first + 1;
+    while (n < limit && end < parts.size() && parts[end].size() <= limit - n) {
+      n += parts[end].size();
+      ++end;
+    }
+    if (end == first + 1) {
+      if (!packed.empty())
+        packed.append(parts[first]);
+    } else {
+      if (packed.empty())
+        for (auto &part : parts.first(first))
+          packed.append(part);
+      packed.append(join(parts.subspan(first, end - first), n, resource_));
+    }
+    first = end;
+  }
+  if (packed.empty())
+    return;
+  local_ = std::move(packed.local_);
+  heap_ = std::move(packed.heap_);
+  head_ = 0;
+  count_ = packed.count_;
+  extend_ = can_extend();
+}
+
+bytes buffer_chain::join(std::span<const bytes> parts, std::size_t size,
+                         std::pmr::memory_resource *resource) {
+  auto joined = parts.front();
+  for (const auto &part : parts.subspan(1)) {
+    if (!joined.try_extend(part))
+      break;
+  }
+  if (joined.size() == size)
+    return joined;
+  auto dest = resource ? bytes_mut::allocate(size, *resource)
+                       : bytes_mut::allocate(size);
+  for (auto &segment : parts)
+    (void)dest.append(segment.view());
+  return std::move(dest).freeze();
 }
 
 bytes buffer_chain::coalesce_impl(std::pmr::memory_resource *resource) const {
   if (empty())
     return {};
-  auto joined = segments().front();
-  for (const auto &part : segments().subspan(1)) {
-    if (!joined.try_extend(part))
-      break;
-  }
-  if (joined.size() == size_)
-    return joined;
-  auto dest = resource ? bytes_mut::allocate(size_, *resource)
-                       : bytes_mut::allocate(size_);
-  for (auto &segment : segments())
-    (void)dest.append(segment.view());
-  return std::move(dest).freeze();
+  return join(segments(), size_, resource);
 }
 
-void cursor::next() noexcept {
-  if (!parts_.empty())
-    parts_ = parts_.subspan(1);
-  if (!parts_.empty())
-    chunk_ = parts_.front().view();
-}
-
-bool cursor::advance(std::size_t n) noexcept {
+bool cursor::advance_slow(std::size_t n) noexcept {
   if (n > remaining_)
     return false;
   remaining_ -= n;
   while (n) {
     auto step = std::min(n, chunk_.size());
     chunk_ = chunk_.subspan(step);
-    if (chunk_.empty())
-      next();
+    if (chunk_.empty() && !parts_.empty()) {
+      parts_ = parts_.subspan(1);
+      if (!parts_.empty())
+        chunk_ = parts_.front().view();
+    }
     n -= step;
   }
   return true;

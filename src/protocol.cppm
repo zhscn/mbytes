@@ -661,17 +661,48 @@ export template <forward_byte_cursor A, forward_byte_cursor B>
   return a.chunk().size() <=> b.chunk().size();
 }
 
+// On uniform-endian hosts the same byte swap handles both directions.
+template <integer T, bool Little, bool Encode> T wire_order(T value) {
+  if constexpr (sizeof(T) == 1 ||
+                std::endian::native ==
+                    (Little ? std::endian::little : std::endian::big))
+    return value;
+  else {
+    auto bytes = std::bit_cast<std::array<std::byte, sizeof(T)>>(value);
+    if constexpr (std::endian::native == std::endian::little ||
+                  std::endian::native == std::endian::big) {
+      std::reverse(bytes.begin(), bytes.end());
+    } else {
+      T result = 0;
+      for (std::size_t i = 0; i < bytes.size(); ++i) {
+        auto shift = 8 * (Little ? i : bytes.size() - i - 1);
+        if constexpr (Encode)
+          bytes[i] = static_cast<std::byte>((value >> shift) & 0xffu);
+        else
+          result |= static_cast<T>(std::to_integer<T>(bytes[i]) << shift);
+      }
+      if constexpr (!Encode)
+        return result;
+    }
+    return std::bit_cast<T>(bytes);
+  }
+}
+
 template <integer T, bool Little, class C>
 std::optional<T> read_integer(C &input) {
-  std::array<std::byte, sizeof(T)> buf;
-  if (!mbytes::read_exact(input, buf))
-    return std::nullopt;
-  T result = 0;
-  for (std::size_t i = 0; i < buf.size(); ++i) {
-    auto shift = 8 * (Little ? i : buf.size() - i - 1);
-    result |= static_cast<T>(std::to_integer<T>(buf[i]) << shift);
+  T value;
+  // Through reader_ref, read_exact already dispatches the full read once.
+  if constexpr (!std::same_as<C, reader_ref>) {
+    auto part = input.chunk();
+    if (part.size() >= sizeof(T)) {
+      std::memcpy(&value, part.data(), sizeof(T));
+      (void)input.advance(sizeof(T));
+      return wire_order<T, Little, false>(value);
+    }
   }
-  return result;
+  if (!mbytes::read_exact(input, std::as_writable_bytes(std::span{&value, 1})))
+    return std::nullopt;
+  return wire_order<T, Little, false>(value);
 }
 
 export template <integer T, class C>
@@ -688,12 +719,12 @@ export template <integer T, class C>
 
 template <integer T, bool Little, byte_sink S>
 bool write_integer(S &output, T value) {
-  std::array<std::byte, sizeof(T)> buf;
-  for (std::size_t i = 0; i < buf.size(); ++i) {
-    auto shift = 8 * (Little ? i : buf.size() - i - 1);
-    buf[i] = static_cast<std::byte>((value >> shift) & 0xffu);
-  }
-  return mbytes::write_exact(output, buf);
+  auto dst = mbytes::prepare(output, sizeof(T));
+  if (dst.empty())
+    return false;
+  auto encoded = wire_order<T, Little, true>(value);
+  std::memcpy(dst.data(), &encoded, sizeof(T));
+  return output.commit(sizeof(T));
 }
 
 export template <integer T, byte_sink S>

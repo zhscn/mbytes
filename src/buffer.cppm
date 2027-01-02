@@ -229,7 +229,12 @@ public:
   byte_span view() const && = delete;
   byte_span view() const & noexcept { return space_.first(size_); }
   mutable_byte_span writable_tail() & noexcept { return space_.subspan(size_); }
-  [[nodiscard]] bool commit(std::size_t n) noexcept;
+  [[nodiscard]] bool commit(std::size_t n) noexcept {
+    if (n > capacity() - size_)
+      return false;
+    size_ += n;
+    return true;
+  }
   [[nodiscard]] bool append(byte_span input) noexcept;
   [[nodiscard]] bytes_mut split_to(std::size_t n);
   [[nodiscard]] bytes_mut split_off(std::size_t offset);

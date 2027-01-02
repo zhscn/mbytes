@@ -1,3 +1,4 @@
+#include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -11,8 +12,54 @@ void check(bool ok) {
     std::abort();
   }
 }
+
+void receive() {
+  using namespace std::literals;
+  int fd[2];
+  check(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+  std::array<iovec, 6> vec{};
+  std::pmr::monotonic_buffer_resource resource;
+  mbytes::iov_receiver receiver(resource, 4);
+  check(!receiver.commit(0) && !receiver.prepare({}).size);
+  check(!receiver.prepare(vec, 0).count);
+  auto batch = receiver.prepare(vec, 21);
+  check(batch.count == 6 && batch.size == 21 && vec.back().iov_len == 1);
+  auto *second = static_cast<std::byte *>(vec[1].iov_base);
+  check(!receiver.prepare(vec).count && !receiver.commit(22));
+  check(::write(fd[0], "abcdef", 6) == 6);
+  auto n = ::readv(fd[1], vec.data(), static_cast<int>(batch.count));
+  check(n == 6);
+  auto first = receiver.commit(n);
+  check(first && first->size() == 6 && first->segment_count() == 2);
+  check(first->segments()[1].data() == second && !receiver.commit(n));
+  batch = receiver.prepare(vec, 20);
+  check(batch.count == 6 && vec[0].iov_base == second + 2 &&
+        vec[0].iov_len == 2 && vec[5].iov_len == 2);
+  check(::write(fd[0], "0123456789abcdefghij", 20) == 20);
+  msghdr message{};
+  message.msg_iov = vec.data();
+  message.msg_iovlen = batch.count;
+  n = ::recvmsg(fd[1], &message, MSG_WAITALL);
+  check(n == 20);
+  auto next = receiver.commit(n);
+  check(next && next->segment_count() == 6 &&
+        next->segments()[0].data() == second + 2);
+  check(mbytes::compare(mbytes::make_cursor(*first),
+                        mbytes::make_cursor("abcdef"sv)) == 0);
+  check(mbytes::compare(mbytes::make_cursor(*next),
+                        mbytes::make_cursor("0123456789abcdefghij"sv)) == 0);
+  auto *last = static_cast<std::byte *>(vec.back().iov_base);
+  check(receiver.prepare(vec, 1).size == 1 && vec[0].iov_base == last + 2);
+  receiver.cancel();
+  check(!receiver.commit(1));
+  check(receiver.prepare(vec, 2).size == 2 && vec[0].iov_base == last + 2);
+  auto eof = receiver.commit(0);
+  check(eof && eof->empty());
+  check(::close(fd[0]) == 0 && ::close(fd[1]) == 0);
+}
 } // namespace
 int main() {
+  receive();
   mbytes::buffer_chain chain, prefix, trailer;
   using namespace std::literals;
   check(mbytes::write_exact(prefix, mbytes::as_byte_span("head"sv)));

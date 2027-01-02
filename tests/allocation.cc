@@ -173,7 +173,27 @@ int main() {
   CHECK(dst.empty() && prefix.segment_count() == 6 && calls == before);
   CHECK(prefix.prepare(1).data() == reserved);
 
+  buffer_chain reserved_chain;
+  reserved_chain.reserve_segments(16);
+  before = calls;
+  for (int i = 0; i < 16; ++i)
+    reserved_chain.append(literal);
+  CHECK(calls == before);
+  auto front = reserved_chain.split_to(4 * literal.size());
+  reserved_chain.prepend(std::move(front));
+  reserved_chain.pack(5);
+  CHECK(calls == before && reserved_chain.segment_count() == 16);
+
 #ifdef __cpp_exceptions
+  fail_next = true;
+  try {
+    reserved_chain.pack(6);
+    CHECK(false);
+  } catch (const std::bad_alloc &) {
+    CHECK(reserved_chain.segment_count() == 16 && reserved_chain.size() == 48);
+    for (auto &segment : reserved_chain.segments())
+      CHECK(segment.data() == literal.data());
+  }
   auto spare = many.writable_tail();
   fail_next = true;
   try {
