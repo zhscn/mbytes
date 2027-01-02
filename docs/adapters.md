@@ -1,13 +1,10 @@
 # Adapting External Buffers and Transports
 
-Start by deciding whether the bytes outlive the current call:
-
-- **Synchronous parsing or encoding**: borrow the transport's existing memory
-  through a cursor, `byte_input`, or `byte_sink` without allocating or copying.
-- **Deferred work or asynchronous I/O**: retain the backing storage via
-  `bytes::from_owner`, `bytes::adopt`, `buffer_chain`, or the transport's own
-  handle—a cursor or `bytes_view` only records a read position and never extends
-  payload lifetime.
+Start with the lifetime of the data. For a synchronous call, borrow the
+transport's storage through a cursor or sink. For deferred work, keep the
+native owner or transfer ownership with `bytes::from_owner` or
+`bytes::adopt`. A borrowed cursor or `bytes_view` can still point into
+the original descriptor sequence, so keep those descriptors stable too.
 
 ## Choosing an Integration Path
 
@@ -18,7 +15,7 @@ Start by deciding whether the bytes outlive the current call:
 | Single-pass chunk stream (`absl::Cord::Chunks()`, `std::views::istream`) | `from_chunks(parts[, project])` (yields move-only `byte_input`) | [Stream Single-Pass Ranges](#2-stream-single-pass-ranges) |
 | Native view with its own fragment cursor (`FragmentedView`) | Custom `forward_byte_cursor` / `sized_byte_cursor` wrapper | [Wrap a Native Fragmented View](#3-wrap-a-native-fragmented-view) |
 | Fixed output window or growable buffer queue (`folly::IOBufQueue`, `absl::CordBuffer`) | Custom `byte_sink` (with optional `prepare(minimum)`) | [Implement a Custom Sink](#4-implement-a-custom-sink-and-resume-short-writes) |
-| Standard library stream buffers (`std::streambuf`, `std::stringbuf`, `std::istream` / `std::ostream`) | `make_cursor(buf.view())`, zero-copy `std::streambuf` bridge, or staging `byte_input` / `byte_sink` | [Bridge `std::streambuf` and `iostream`](#5-bridge-stdstreambuf-and-iostream) |
+| Standard library stream buffers (`std::streambuf`, `std::stringbuf`, `std::istream` / `std::ostream`) | Borrow a view, expose a stream buffer, or transfer bytes using the stream's actual read and write counts. | [Bridge `std::streambuf` and `iostream`](#5-bridge-stdstreambuf-and-iostream) |
 | Move-constructible owner or cache pin (`std::vector`, `rocksdb::PinnableSlice`, `hf3fs::DownwardBytes`) | `bytes::from_owner` / `bytes_mut::from_owner` | [Retain an External Owner](#6-retain-an-external-owner-with-from_owner) |
 | Raw span with a custom release hook (driver RX ring or custom pool slot) | `bytes::adopt` / `bytes_mut::adopt` | [Adopt Callback-Managed Memory](#7-adopt-callback-managed-memory) |
 | Custom arena (`std::pmr::memory_resource`) or preallocated DMA slab | `bytes_mut::allocate(..., resource, align)` or `bytes_mut::adopt` | [Supply Custom Backing Storage](#8-supply-custom-backing-storage-and-async-lifetimes) |
@@ -43,7 +40,22 @@ invariants below:
 | `byte_cursor` | `chunk() const -> byte_span`<br>`advance(n) -> bool` | `chunk()` obeys the `byte_input` rules. `advance(n)` consumes `n` bytes across one or more fragments atomically (`advance(0)` always returns `true`, even at end of input). If fewer than `n` bytes remain, it returns `false` and leaves the cursor unchanged. |
 | `forward_byte_cursor` | `byte_cursor` + `std::copyable` | Copies represent independent read positions over stable payload memory. Advancing one copy must never mutate shared offsets or invalidate spans read from another copy. |
 | `sized_byte_cursor` | `byte_cursor` + `remaining() const -> std::size_t` | `remaining()` returns the exact total number of unread bytes across all remaining fragments. |
-| `byte_sink` | `writable_tail() -> mutable_byte_span`<br>`commit(n) -> bool`<br>*(optional)* `prepare(min) -> mutable_byte_span` | `writable_tail()` returns currently available uninitialized space. `commit(n)` publishes the first `n` bytes of that space (`n <= writable_tail().size()`) and returns `true`, or leaves published bytes unchanged and returns `false`. Growable sinks may also define `prepare(min)` (invoked via `mbytes::prepare(sink, min)`). |
+| `byte_sink` | `writable_tail() -> mutable_byte_span`<br>`commit(n) -> bool`<br>Optional `prepare(min) -> mutable_byte_span` | The caller initializes a prefix of the window. A successful `commit(n)` publishes the first `n` bytes. Reject an oversized count. A failed commit publishes nothing. |
+
+### Choose the weakest contract that fits
+
+| Task | Required capability | Progress on short input or output |
+| --- | --- | --- |
+| `read_at_most`, `skip_at_most`, `copy_to` | `byte_input`, plus a `byte_sink` for `copy_to` | Consume only the bytes read, skipped or committed. |
+| `can_advance` | `sized_byte_cursor` or `forward_byte_cursor` | Check availability while preserving the position. |
+| `read_exact`, `read_be`, `read_le` | `forward_byte_cursor` or a `reader_ref` borrowing one | Preserve the position and destination on short input. |
+| `take_prefix` | `forward_byte_cursor` | Return `std::nullopt` and preserve the position on short input. |
+| `write_exact`, `write_be`, `write_le` | `byte_sink` | Publish one whole field or return `false`. |
+| `write_at_most` | `byte_sink` | Return the length of the committed prefix. |
+
+`reader_ref` and `writer_ref` let a non-template function operate on a
+caller's position or destination. Both borrow lvalues. Keep the typed
+cursor at the framing boundary when a parser needs an independent copy.
 
 ---
 
@@ -164,12 +176,10 @@ int main() {
 - **Finish using each accepted span inside the callback** of
   `for_each_chunk_while`, because advancing to the next element may reuse the
   underlying buffer.
-- **Capabilities**: Move-only `byte_input` streams work with `copy_to` and
-  `for_each_chunk_while`. Operations requiring multi-fragment lookahead or
-  independent positions (`read_exact`, `read_be`/`read_le`, `take_prefix`,
-  `compare`, `reader_ref`) require a `forward_byte_cursor`—buffer the needed
-  prefix into `bytes_mut` first if your wire protocol needs rollback on a
-  single-pass source.
+- **Choose how much to consume**. Use `read_at_most` to fill a bounded
+  destination, `skip_at_most` to discard a prefix, or `copy_to` to stream
+  into a sink. For rollback, buffer the required bytes first and parse
+  them through a forward cursor. The original stream has already advanced.
 - **Real-world example**: [rocksdb_cord.cc](../examples/interop/rocksdb_cord.cc)
   streams `absl::Cord::Chunks()` back into a contiguous `bytes_mut` via
   `copy_to`.
@@ -178,9 +188,11 @@ int main() {
 
 ## 3. Wrap a Native Fragmented View
 
-If a framework already provides a value-type fragmented view with its own cursor
-mechanics (rather than a standard C++ range), wrap it directly in a small struct
-implementing `chunk()`, `advance(n)`, and optionally `remaining()`:
+ScyllaDB's `FragmentedView` already tracks a read position and the number
+of bytes left. This excerpt from [scylla.cc](../examples/interop/scylla.cc)
+uses those operations to implement both `forward_byte_cursor` and
+`sized_byte_cursor`. The original buffer owns the fragments and must
+outlive all copies of the view.
 
 ```cpp
 template <FragmentedView V>
@@ -189,51 +201,48 @@ class scylla_cursor {
 
 public:
     explicit scylla_cursor(V v) : pos_(std::move(v)) {
-        skip_empty_fragments(pos_); // 1. Skip leading empty fragments.
+        skip_empty_fragments(pos_);
     }
 
-    std::size_t remaining() const { return pos_.size_bytes(); } // 4. Exact unread bytes.
+    std::size_t remaining() const { return pos_.size_bytes(); }
 
     mbytes::byte_span chunk() const {
-        if (pos_.empty()) return {}; // 2. Empty span means EOF.
+        if (pos_.empty()) return {};
         return mbytes::as_byte_span(pos_.current_fragment());
     }
 
     bool advance(std::size_t n) {
-        if (n > remaining()) return false; // 3. Atomic failure on short input.
+        if (n > remaining()) return false;
         if (n) {
             pos_.remove_prefix(n);
-            skip_empty_fragments(pos_); // Maintain non-empty chunk invariant.
+            skip_empty_fragments(pos_);
         }
-        return true; // `advance(0)` succeeds even at EOF.
+        return true;
     }
 };
 ```
 
-Checklist for custom cursor wrappers (as shown in
-[scylla.cc](../examples/interop/scylla.cc)):
+When adapting another native view, test these cases.
 
-1. **Skip empty fragments eagerly** on construction and after advancing so
-   `chunk().empty()` never triggers prematurely before real data ends.
-2. **Preserve atomicity in `advance(n)`**: check `n <= remaining()` (or test a
-   copy first if unsized) before mutating state, and return `true` for
-   `advance(0)`.
-3. **Verify copy independence**: C++ checks `std::copyable` syntactically, so
-   test that copying your wrapper and advancing one instance leaves the other
-   reading the original bytes.
-4. **Qualify algorithm calls with `mbytes::`**: because a custom cursor type
-   lives outside `namespace mbytes`, call `mbytes::take_prefix(cursor, n)` and
-   `mbytes::read_be<T>(cursor)` explicitly rather than relying on ADL.
+1. Leading and interior empty fragments are skipped. An empty `chunk()`
+   always signals the end of input.
+2. `advance(0)` succeeds even at the end. A request past the end leaves
+   the position unchanged. An unsized forward cursor can try the advance
+   on a copy first.
+3. After advancing one copy, the other still reads the original bytes.
+   `std::copyable` alone cannot check this property.
+
+Qualify calls such as `mbytes::take_prefix(input, n)` when your cursor
+lives outside `namespace mbytes`.
 
 ---
 
 ## 4. Implement a Custom Sink and Resume Short Writes
 
-Any type offering `writable_tail() -> mutable_byte_span` and `commit(n) -> bool`
-models `byte_sink`. When `copy_to` fills a sink completely (or `commit` returns
-`false`), it stops without consuming the remaining input bytes, allowing you to
-swap in the next output buffer and continue from the exact byte where the first
-write stopped:
+A fixed output window needs just `writable_tail()` and `commit(n)`.
+`copy_to` advances the input only after a successful commit. If the
+window fills or the sink rejects a commit, pass the same input to the
+next sink to resume at the first unwritten byte.
 
 ```cpp
 import std;
@@ -279,12 +288,21 @@ int main() {
 
 ### Supporting On-Demand Growth (`prepare`)
 
-When an encoder needs `minimum` *contiguous* bytes in a growable container (such
-as a length-prefixed header or an `async_read` target), add
-`mutable_byte_span prepare(std::size_t minimum)` to your sink. Both manual
-reservations via `mbytes::prepare(sink, minimum)` (or `writer_ref::prepare(minimum)`)
-and atomic field writers (`write_exact`, `write_be<T>`, `write_le<T>`) automatically
-use it:
+`writable_tail()` exposes capacity available now. A sink that can obtain
+more space may add `mutable_byte_span prepare(std::size_t minimum)`.
+`mbytes::prepare` calls that member when available and returns an empty
+span if the result is too short. `writer_ref` preserves this behavior.
+
+The requested minimum depends on the operation. An exact field writer
+requests the full field width. `copy_to` and `write_at_most` request one
+byte and fill as much of the returned window as possible. A fixed
+`bytes_mut` can therefore accept a prefix of a large transfer. A
+`buffer_chain` can fill the current block and continue in the next.
+
+Treat the window as a temporary borrow. A subsequent reservation may
+move storage. If a transport can accept only part of a write, keep the
+unwritten suffix in the adapter or [track progress with a cursor](#5-bridge-stdstreambuf-and-iostream).
+Returning `false` after publishing a prefix would let a retry duplicate it.
 
 - [folly_asio.cc](../examples/interop/folly_asio.cc) maps `prepare(min)` to
   `folly::IOBufQueue::preallocate(min, min)` and `commit(n)` to
@@ -293,10 +311,6 @@ use it:
 - [rocksdb_cord.cc](../examples/interop/rocksdb_cord.cc) wraps
   `absl::CordBuffer::available()` and `IncreaseLengthBy(n)` in a fixed-capacity
   `byte_sink` loop to build an `absl::Cord`.
-- For scatter-gather POSIX sends, `fill_iov` in `mbytes.posix` handles short
-  `writev` calls identically: advance the cursor by the positive byte count
-  written—even if it lands mid-descriptor—and call `fill_iov` again for the
-  remainder (see [tests/posix.cc](../tests/posix.cc)).
 
 ---
 
@@ -304,15 +318,15 @@ use it:
 
 How you connect `std::streambuf` depends on which side owns the memory:
 
-- **In-memory stream buffers**: C++20 `std::stringbuf::view()` (and C++23
-  `std::spanbuf::span()`) already expose a contiguous range—pass it directly to
-  `mbytes::make_cursor(buf.view())` for zero-copy forward cursor access.
+- **In-memory stream buffers**. Use `mbytes::make_cursor(buf.view())`
+  for a C++20 `std::stringbuf` or `mbytes::make_cursor(buf.span())` for a
+  C++23 `std::spanbuf`. Keep the underlying storage stable during traversal.
 - **Passing `mbytes` buffers to `std::istream` / `std::ostream` APIs**: Subclass
   `std::streambuf` and point `setg` / `setp` directly at `chunk()` and
   `writable_tail()` (or `prepare`) for zero-copy streaming.
-- **Reading or writing an arbitrary external `std::streambuf&`**: Because
-  `gptr()` and `pptr()` are `protected` (and remain null on unbuffered streams),
-  use a small inline staging buffer with `sgetc`/`in_avail`/`sgetn` and `sputn`.
+- **Working with an existing `std::streambuf&`**. Its get and put pointers
+  are protected. Read into a small staging array with `sgetn` and advance
+  an output cursor by the count returned by `sputn`.
 
 ### Expose an `mbytes` Input or Sink as a Zero-Copy `std::streambuf`
 
@@ -340,13 +354,13 @@ protected:
             else
                 (void)input_.consume(mapped_);
             mapped_ = 0;
+            setg(nullptr, nullptr, nullptr);
         }
         auto part = input_.chunk();
         if (part.empty())
             return traits_type::eof();
         mapped_ = part.size();
-        // Read-only get area: leave pbackfail() at its default so putback never
-        // mutates the underlying bytes.
+        // The default pbackfail rejects attempts to replace a character.
         auto* base = const_cast<char*>(reinterpret_cast<const char*>(part.data()));
         setg(base, base, base + mapped_);
         return traits_type::to_int_type(*gptr());
@@ -361,11 +375,10 @@ class output_streambuf final : public std::streambuf {
     S& sink_;
 
     bool flush_pending() {
+        if (!pbase()) return true;
         auto n = static_cast<std::size_t>(pptr() - pbase());
-        if (!n) return true;
-        if (!sink_.commit(n)) return false;
         setp(nullptr, nullptr);
-        return true;
+        return !n || sink_.commit(n);
     }
 
 protected:
@@ -390,7 +403,6 @@ protected:
 
 public:
     explicit output_streambuf(S& sink) : sink_(sink) {}
-    ~output_streambuf() override { (void)flush_pending(); }
 };
 
 int main() {
@@ -408,22 +420,31 @@ int main() {
         output_streambuf out_buf(out_storage);
         std::ostream out(&out_buf);
         out << first << ':' << second;
-        out.flush();
+        if (!out.flush()) return 1;
     }
     return mbytes::compare(mbytes::make_cursor(out_storage),
                            mbytes::make_cursor("hello:world"sv)) == 0 ? 0 : 1;
 }
 ```
 
-### Adapt an External `std::streambuf&` as `byte_input` or `byte_sink`
+The output bridge commits a window when it fills and the next character
+arrives, or when the caller flushes. Flush explicitly and check the
+stream state before using the result. Keep the sink exclusively available
+to the bridge until then. The input bridge owns its read position and
+advances it one complete chunk at a time.
 
-An arbitrary `std::streambuf&` (such as `std::filebuf` or a custom stream)
-refills its buffer destructively on `underflow()` and may not support seeking,
-so its read side models move-only `byte_input` rather than `forward_byte_cursor`.
-Using a small inline staging array keeps the adapter entirely on the public
-`sgetc` / `in_avail` / `sgetn` and `sputn` interface—preserving custom
-`xsgetn`/`xsputn` overrides and working seamlessly on unbuffered streams without
-blocking past available chunks:
+### Transfer data through an external `std::streambuf`
+
+Reading a stream can overwrite the previous chunk. This input adapter
+keeps a staging array valid until its last byte is consumed. `sgetc`
+can block while waiting for the first character. `in_avail` helps size
+the subsequent request. Keep reading through the adapter while it holds
+prefetched bytes.
+
+On output, `sputn` may accept a prefix. Encode into a sink first, then
+pass a cursor over the committed bytes to `write_some`. A short count
+leaves the cursor at the first unsent byte. The example limits each write
+to three bytes to exercise this path.
 
 ```cpp
 import std;
@@ -477,36 +498,39 @@ public:
     }
 };
 
-class streambuf_sink {
-    std::streambuf* sb_;
-    std::array<std::byte, 256> buf_{};
+std::size_t write_some(std::streambuf& sb, mbytes::byte_cursor auto& input) {
+    auto part = input.chunk();
+    if (part.empty()) return 0;
+    auto count = std::min<std::size_t>(part.size(), 4096);
+    auto put = sb.sputn(reinterpret_cast<const char*>(part.data()),
+                       static_cast<std::streamsize>(count));
+    if (put <= 0) return 0;
+    auto sent = static_cast<std::size_t>(put);
+    (void)input.advance(sent);
+    return sent;
+}
 
-public:
-    explicit streambuf_sink(std::streambuf& sb) noexcept : sb_(&sb) {}
-
-    mbytes::mutable_byte_span writable_tail() noexcept { return buf_; }
-
-    bool commit(std::size_t n) {
-        if (n > buf_.size()) return false;
-        if (!n) return true;
-        auto put = sb_->sputn(reinterpret_cast<const char*>(buf_.data()),
-                              static_cast<std::streamsize>(n));
-        return put == static_cast<std::streamsize>(n);
+struct short_writer : std::stringbuf {
+    std::streamsize xsputn(const char* p, std::streamsize n) override {
+        return std::stringbuf::xsputn(p, std::min<std::streamsize>(n, 3));
     }
 };
 
 static_assert(mbytes::byte_input<streambuf_input>);
-static_assert(mbytes::byte_sink<streambuf_sink>);
 
 int main() {
     using namespace std::literals;
-    std::stringbuf wire;
-    streambuf_sink sink(wire);
-    if (!mbytes::write_be<std::uint16_t>(sink, 5))
+    auto packet = mbytes::bytes_mut::allocate(7);
+    if (!mbytes::write_be<std::uint16_t>(packet, 5) ||
+        !mbytes::write_exact(packet, mbytes::as_byte_span("frame"sv)))
         return 1;
-    auto body = mbytes::make_cursor("frame"sv);
-    if (mbytes::copy_to(body, sink) != 5)
-        return 1;
+
+    short_writer wire;
+    auto unsent = mbytes::make_cursor(packet);
+    if (write_some(wire, unsent) != 3 || unsent.remaining() != 4) return 1;
+    while (unsent.remaining()) {
+        if (!write_some(wire, unsent)) return 1;
+    }
 
     streambuf_input input(wire);
     auto received = mbytes::bytes_mut::allocate(16);
@@ -519,18 +543,18 @@ int main() {
 }
 ```
 
-Use `copy_to` when streaming arbitrary lengths into `streambuf_sink`; atomic
-field writers (`write_be`, `write_le`, `write_exact`) fit any single field up to
-the staging array capacity.
+For a nonempty input, a zero count means no progress. Let the caller
+handle the stream error or wait until the destination is ready.
 
 ---
 
 ## 6. Retain an External Owner with `from_owner`
 
-When data lives inside an external RAII object (a `std::vector`, a database
-cache pin, or an arena-allocated message), move the owner into
-`bytes::from_owner` or `bytes_mut::from_owner` alongside a projection that
-selects the active byte span:
+Move the object that keeps the data alive, such as a vector or a database
+cache pin, into `bytes::from_owner` or `bytes_mut::from_owner`. A projection
+selects a range backed by the owner. That range must stay at the same
+address until the final release. For immutable data, keep other holders
+from modifying the range. For writable storage, transfer exclusive access.
 
 ```cpp
 import std;
@@ -543,7 +567,7 @@ struct page {
 int main() {
     auto lease = std::make_unique<page>();
 
-    // Reserve the first 16 bytes for private metadata; expose the rest as writable capacity.
+    // Reserve the first 16 bytes for private metadata.
     auto slot = mbytes::bytes_mut::from_owner(std::move(lease), [](auto& owner) {
         return std::span{owner->storage}.subspan(16);
     });
@@ -556,8 +580,9 @@ int main() {
 }
 ```
 
-Key details:
-
+- **Writable capacity**. `bytes_mut::from_owner` takes exclusive access
+  to the projected region. This example starts with `capacity() == 240`
+  and `size() == 0`. Only committed bytes appear in the frozen payload.
 - **Post-move projection**: `from_owner` moves the owner into its heap control
   block *before* calling `project(stored_owner)` once. This makes it safe even
   when the owner holds inline storage (such as `std::array`) whose address
@@ -620,9 +645,10 @@ Callback guarantees:
 
 - The callback must be **nothrow-movable** and **nothrow-invocable** with zero
   arguments (`noexcept`).
-- It executes **exactly once**: on the thread that destroys the final non-empty
-  handle, immediately if the adopted span is empty, or immediately during
-  cleanup if allocating the control block throws `std::bad_alloc`.
+- The thread dropping the final reference runs the callback **exactly once**.
+  A writable region with spare capacity or a C token can hold that
+  reference. For an empty span or a failed control-block allocation,
+  `adopt` runs the callback immediately.
 - Because the last `bytes` slice may be destroyed on any worker thread, make
   sure the callback itself is thread-safe (or posts the return back to the
   owning reactor/thread).
@@ -655,23 +681,30 @@ recycles individual slots independently, give each slot its own lease.
   do not keep memory alive. Move the owning `bytes`, `buffer_chain`, or native
   handle into the async completion callback, as `send_frame` does in
   [folly_asio.cc](../examples/interop/folly_asio.cc).
-- **Batch large chains cleanly**: If a message has more segments than your
-  fixed descriptor array (for example, 16 `asio::const_buffer` entries), use
-  `for_each_chunk_while` to fill one batch and resume the next send from the
-  returned cursor after completion.
-- **Wait for hardware completion, not waiter cancellation**: With `io_uring`,
-  RDMA, or kernel zero-copy sockets, cancelling a coroutine or user-space waiter
-  does not immediately stop DMA. Retain both the memory registration and the
-  `bytes` / `bytes_mut` handle until the transport confirms local (and, for
-  RDMA, remote) access has ended.
+- **Track completed bytes**. Keep a forward cursor at the first unsent byte.
+  Build descriptors from a copy with `for_each_chunk_while` or
+  [`fill_iov`](../README.md#vectored-posix-send-mbytesposix).
+  The returned position from `for_each_chunk_while` skips every chunk
+  placed in the batch. Use it only after a full send. On a short send,
+  advance the original cursor by the completed byte count and build
+  the next batch from there.
+- **Keep descriptors stable**. Moving a `buffer_chain` can relocate
+  inline descriptors, invalidating a cursor that borrows them. Move the
+  chain into its final location before creating a cursor that must survive
+  across callbacks. A descriptor that points directly to the payload
+  needs the payload owner to remain alive.
+- **Wait for the transport's release signal**. Cancelling a waiter can
+  leave I/O in flight. Keep the storage and any memory registration
+  until the transport confirms that access has ended.
 
 ---
 
 ## 9. Transfer Ownership Across a C ABI
 
 For a synchronous read, keep the C++ handle alive and lend the callee
-`data()` and `size()`. If the callee needs to keep the buffer, transfer its
-reference through [`<mbytes/ffi.h>`](../include/mbytes/ffi.h). The CMake
+the pointer and length from `view()`. If the callee needs to keep the
+buffer, transfer its reference through
+[`<mbytes/ffi.h>`](../include/mbytes/ffi.h). The CMake
 `mbytes::mbytes` and Buck2 `//:mbytes` targets provide both the header and
 the C functions.
 

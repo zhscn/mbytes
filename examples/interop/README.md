@@ -1,20 +1,17 @@
 # Third-Party Interop Examples
 
-Each program in this directory is a standalone C++20 executable demonstrating
-how `mbytes` connects to an external networking or storage library without
-modifying either side.
+These standalone C++20 programs use the same read and write contracts
+with different owners. Choose an example by the integration problem you
+need to solve. Configure `examples/interop` separately with
+`-DMBYTES_EXAMPLE=<name>`. The core library builds independently of
+these third-party dependencies.
 
-The root CMake and Buck2 builds intentionally skip this directory so `mbytes`
-itself stays dependency-free. Configure `examples/interop` separately with
-`-DMBYTES_EXAMPLE=<name>` to build and test one integration at a time—only the
-selected example's dependencies are required.
-
-| Example (`MBYTES_EXAMPLE`) | External Libraries | `mbytes` Mechanisms Exercised |
+| Example (`MBYTES_EXAMPLE`) | What the library supplies | What the adapter does |
 | --- | --- | --- |
-| [`folly_asio`](folly_asio.cc) | Folly `IOBuf` / `IOBufQueue`, standalone Asio | `from_chunks` descriptor projection, `take_prefix`, `for_each_chunk_while` scatter-gather batching, `byte_sink::prepare` (`preallocate`/`postallocate`), `writer_ref` |
-| [`scylla`](scylla.cc) | ScyllaDB `fragmented_temporary_buffer`, Seastar headers | Custom `sized_byte_cursor` wrapper over `FragmentedView`, `take_prefix`, `compare` |
-| [`rocksdb_cord`](rocksdb_cord.cc) | RocksDB `PinnableSlice`, Abseil `Cord` / `CordBuffer` | `bytes::from_owner` cache pin retention, `reader_ref`/`writer_ref` streaming into `CordBuffer`, single-pass `byte_input` over `Cord::Chunks()` |
-| [`hf3fs`](hf3fs.cc) | 3FS `DownwardBytes`, jemalloc arena, Folly logging | `bytes::from_owner` over backward-grown arena storage, zero-copy `slice`, deterministic arena release |
+| [`folly_asio`](folly_asio.cc) | Folly `IOBuf` and `IOBufQueue`, standalone Asio | Borrow fragments with `from_chunks`, keep the owner through send completion and receive into the queue through a `byte_sink`. |
+| [`scylla`](scylla.cc) | ScyllaDB `fragmented_temporary_buffer`, Seastar headers | Wrap a native view as a copyable cursor with a known length. |
+| [`rocksdb_cord`](rocksdb_cord.cc) | RocksDB `PinnableSlice`, Abseil `Cord` and `CordBuffer` | Hold a cache pin across slices and copy data through fixed windows and a single-pass input. |
+| [`hf3fs`](hf3fs.cc) | 3FS `DownwardBytes`, jemalloc arena, Folly logging | Move the owner into `bytes` and expose only its initialized suffix. |
 
 See the [adapter guide](../../docs/adapters.md) for the lifetime and traversal
 contracts behind these patterns.
@@ -56,6 +53,10 @@ header crosses an `IOBuf` boundary, sends only the 5-byte frame body (`abcde`)
 over a local UNIX stream socket pair while leaving trailing next-frame bytes
 unsent, and receives into a `folly::IOBufQueue` via `writer_ref::prepare(5)` and
 `commit(n)`.
+
+The example requires the whole body to fit in one array of 16 send
+descriptors. For larger batches or partial completions, follow the
+[cursor resumption rules](../../docs/adapters.md#asynchronous-sends-and-registered-memory).
 
 ### Dependencies
 
@@ -100,15 +101,31 @@ and verifies that 1 unread byte remains.
 
 - [ScyllaDB source checkout](https://github.com/scylladb/scylladb/tree/b8cf075019ad0f3829319cb7ba99237efbc52a4e)
   containing `utils/fragmented_temporary_buffer.hh`.
-- Configured [Seastar build tree](https://github.com/scylladb/seastar/tree/78f64e2317b19c7e34ba61f5e8ea85f083eca1da)
-  providing generated headers and `seastar.pc`, plus `pkg-config` and
-  development headers for `fmt`, Boost, and xxHash.
+- [Seastar sources](https://github.com/scylladb/seastar/tree/78f64e2317b19c7e34ba61f5e8ea85f083eca1da)
+  and a matching CMake build directory containing `seastar.pc`.
+  Install the dependencies needed to configure Seastar, plus `pkg-config`
+  and development headers for `fmt`, Boost, and xxHash.
+
+The example compiles the selected headers in C++20 mode. Seastar
+revisions that use `std::byteswap` in `seastar/core/byteorder.hh`
+require C++23. Use the linked revision for this example. Configuring
+Seastar generates the package metadata needed by the view adapter.
+If you already have a matching build, set `seastar_build` to its
+directory and skip the configure step.
+
+```sh
+seastar_build="$PWD/build/interop/seastar-${cc##*/}"
+cmake -S "$deps/seastar" -B "$seastar_build" -G Ninja \
+    -DCMAKE_CXX_COMPILER="$cxx" -DCMAKE_CXX_STANDARD=20 \
+    -DSeastar_TESTING=OFF -DSeastar_APPS=OFF \
+    -DSeastar_DEMOS=OFF -DSeastar_DOCS=OFF
+```
 
 ### Build and Test
 
 ```sh
-export PKG_CONFIG_PATH="$deps/seastar/build${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-pkg-config --modversion seastar
+export PKG_CONFIG_PATH="$seastar_build${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+pkg-config --variable=pcfiledir seastar
 
 build="build/interop/scylla-${cc##*/}"
 cmake -S examples/interop -B "$build" -G Ninja \
@@ -119,21 +136,22 @@ cmake --build "$build" --target scylla -j 4
 ctest --test-dir "$build" --output-on-failure
 ```
 
-> **Note:** This example exercises the header-only view in a plain process using
-> Seastar's include paths and `-D` flags while garbage-collecting unused Seastar
-> I/O symbols (`--gc-sections`). Applications running actual Seastar futures
-> must link the full Seastar library and runtime flags.
+Check that `pkg-config` reports the expected directory. When switching
+Seastar builds, choose a fresh example build directory so CMake picks up
+the new include paths. The example uses Seastar's headers and `-D` flags
+and discards unused I/O symbols with `--gc-sections`. Applications that
+run Seastar futures also need the runtime and its link flags.
 
 ---
 
 ## 3. RocksDB `PinnableSlice` and Abseil `Cord` (`rocksdb_cord`)
 
-[rocksdb_cord.cc](rocksdb_cord.cc) wraps a `rocksdb::PinnableSlice` (with a
-custom cache-release hook) via `bytes::from_owner`, slices off a 7-byte header
-while verifying the cache entry stays pinned, copies the 64 KiB payload into
-successive `absl::CordBuffer` chunks through `reader_ref` and `writer_ref`,
-streams `Cord::Chunks()` back as a single-pass `byte_input`, and confirms the
-pin is released exactly once when the final slice drops.
+[rocksdb_cord.cc](rocksdb_cord.cc) wraps a 64 KiB `rocksdb::PinnableSlice`
+with `bytes::from_owner`. A slice keeps the pin alive after the original
+handle is dropped. The example skips a 7-byte header and copies the
+remaining bytes into successive `absl::CordBuffer` windows through
+`reader_ref` and `writer_ref`. It then reads `Cord::Chunks()` through
+`from_chunks` and checks that the final slice releases the pin once.
 
 ### Dependencies
 

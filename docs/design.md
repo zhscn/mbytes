@@ -66,21 +66,20 @@ contiguous prefix via `chunk() -> byte_span` and consumes bytes via
 
 ### Orthogonal Input Capabilities
 
-`mbytes` separates single-pass streaming, multi-pass rollback, and O(1) total
-length queries into independent concepts so adapters never pay for guarantees
-their source cannot cheaply provide:
+Independent positions and a known length solve different problems.
+`forward_byte_cursor` lets a parser try a read on a copy.
+`sized_byte_cursor` reports the remaining length. A type can provide
+either capability or both.
 
 - **Forward ranges (`chunk_cursor`)**: When `from_chunks` wraps a
   `std::ranges::forward_range`, `chunk_cursor` projects and caches the current
   non-empty `byte_span` *before* incrementing its iterator (supporting iterators
   that store the current descriptor inside the iterator object itself). A small
-  `copyable_box` stores `std::copyable` projections directly with
-  `[[no_unique_address]]` (zero extra size) and wraps copy-constructible
-  projections that delete `operator=` (such as capturing lambdas) in
-  `std::optional` emplacement so the cursor still satisfies `std::copyable`.
-  Copying the cursor is O(1) and does not scan remaining fragments to precompute
-  total byte length, so `chunk_cursor` models `forward_byte_cursor` without
-  `sized_byte_cursor`.
+  `copyable_box` stores `std::copyable` projections directly. For a
+  capturing lambda that lacks assignment, it reconstructs the projection
+  in a `std::optional` on assignment. Copying the cursor copies the
+  iterator, sentinel, projection and current span. It never scans the
+  sequence to compute a total length.
 - **Single-pass ranges (`input_chunks`)**: An `input_iterator` (such as
   `std::views::istream`) may overwrite its internal buffer on `++it`.
   `input_chunks` is move-only, keeps its iterator parked on the current element
@@ -108,7 +107,8 @@ When the requested bytes fit in the current chunk, `read_exact` copies
 them directly and advances the cursor once. For a field spanning chunks,
 it checks availability with `can_advance` before calling `read_at_most`.
 
-A sized cursor reports the total number of remaining bytes in constant
+A sized cursor supplies the total through `remaining()`. The built-in
+`cursor` and `bytes_view` store this count and return it in constant
 time. For an unsized forward cursor, `can_advance` checks the current
 chunk first. If the chunk is too short, it advances a copy of the cursor
 only as far as the requested prefix.
@@ -121,20 +121,18 @@ host and wire byte orders.
 
 ### Two-Pointer Type Erasure (`reader_ref` and `writer_ref`)
 
-Templating small helpers gives full inlining, while large protocol parsers and
-encoders often benefit from non-template translation-unit boundaries.
-`reader_ref` and `writer_ref` erase concrete cursor and sink types without heap
-allocation or virtual base classes:
+Small templated helpers can inline operations on a concrete cursor or
+sink. A larger parser can accept a `reader_ref` to share one implementation
+across input types. An encoder can do the same with `writer_ref`.
 
 - Each handle stores `{ void* state_; const operations* ops_; }`, where `ops_`
   points to a `static constexpr` function-pointer table instantiated for the
   concrete type.
-- `reader_ref::read_exact` dispatches through `ops_->read` once and runs the
-  chunk-copy loop directly on the concrete `forward_byte_cursor`.
-- Both handles are move-only and borrow an lvalue. Because `reader_ref` aliases
-  one caller-owned cursor instance, it cannot synthesize independent cursor
-  copies—operations like `take_prefix` remain on typed `forward_byte_cursor`
-  values at the framing boundary.
+- `reader_ref::read_exact` dispatches through `ops_->read` once per field.
+  The concrete cursor handles both contiguous and fragmented reads.
+- Both handles are move-only and borrow an lvalue. A `reader_ref` points
+  to one caller-owned position. Keep a typed `forward_byte_cursor` for
+  operations such as `take_prefix` that need an independent position.
 
 Similarly, on the write side, `mbytes::prepare(sink, minimum)` dispatches at
 compile time to `sink.prepare(minimum)` if present (allowing growable queues to
@@ -150,8 +148,9 @@ progress.
 
 ### Compact Handle Footprints and Reference Counting
 
-Owning handles keep their hot data inline and share a minimal two-word
-[`control_block`](../src/buffer.cppm):
+The handles store a span and a reference to a
+[control block](../src/buffer.cppm). The following sizes describe a
+typical 64-bit build. Use the C tokens for a stable foreign interface.
 
 - `bytes` (3 words): `byte_span view_` + `owner_ref owner_`.
 - `bytes_mut` (4 words): `mutable_byte_span space_` + `std::size_t size_` +
@@ -159,21 +158,32 @@ Owning handles keep their hot data inline and share a minimal two-word
 - `control_block` (2 words): `std::atomic<std::size_t> refs` +
   `void (*dispose)(control_block*) noexcept`.
 
-Using an explicit `dispose` function pointer instead of virtual functions or
-`std::shared_ptr` eliminates vtable pointers and unused weak-reference counts
-while letting heap buffers, PMR buffers and external C++ owners
-each define their own teardown routine:
+For managed storage, copying a handle or creating a nonempty slice
+increments `refs` with `std::memory_order_relaxed`. The caller already
+holds a live reference. Overflow at `SIZE_MAX` aborts. Dropping a reference
+uses `std::memory_order_acq_rel`. The thread dropping the last reference
+calls `dispose(block)`, which knows how to release that particular backing
+store. Static ranges and empty immutable handles have a null owner and
+skip the atomic operations.
 
-- **Copying / slicing**: Non-empty copies and slices increment `refs` with
-  `std::memory_order_relaxed` (a live reference is already held by the copying
-  thread; overflow at `SIZE_MAX` aborts).
-- **Destruction**: Dropping an `owner_ref` decrements `refs` with
-  `std::memory_order_acq_rel`, ensuring all prior reads and writes across
-  threads happen-before `dispose(block)` runs on the final release.
-- **Zero-allocation cases**: Empty slices and `bytes::from_static` (validated at
-  compile time via a `consteval` `static_region` constructor that rejects
-  pointers into automatic storage) carry `block_ == nullptr` and perform no
-  atomic operations.
+Reference counting protects the lifetime of the allocation. Callers
+still synchronize access to mutable state and publish initialized bytes
+to other threads through a synchronized handoff.
+
+### A writer owns a region
+
+`bytes_mut::split_off(offset)` partitions a writer's capacity. Each
+result has its own committed prefix and spare suffix. The handles share
+one allocation, so freezing or dropping one region leaves the other
+usable. Even a writer with `size() == 0` can hold a live reference if
+its capacity is nonzero.
+
+A writer can represent a subrange of a shared allocation, a PMR block
+with a specific alignment, or a slot leased from a transport. Its
+capacity bounds the region it may modify. A short reservation leaves
+the writer attached to that region. When the encoded size is unknown,
+`buffer_chain` can supply another block while keeping published ranges
+at their original addresses.
 
 ### Preserving Ownership Across a C ABI
 
@@ -284,14 +294,26 @@ stay at their original addresses.
 
 `commit(n)` extends the last descriptor only when it shares the write
 block and ends at the start of the window. The chain caches this condition
-and checks it again after attaching or replacing segments. Taking a prefix
+and checks it again after attaching segments. A partial `split_to`
 leaves the last segment's end unchanged. Successive commits update the
 descriptor length and total size immediately while preserving the lengths
-of previously copied handles.
-Consecutive fields in the same segment incur no per-field reference count
-updates. After an external attachment, the next write starts a new segment
-in the reserved descriptor. The write window releases its reference when
+of previously copied handles. Consecutive fields in the same segment
+incur no per-field reference count updates. After appending a payload
+from another allocation, the next write starts a new segment in the
+reserved descriptor. The write window releases its reference when
 the block fills, so a split can transfer the last owner of a full block.
+
+### Payload addresses and borrowed descriptors
+
+An append can move descriptors from the inline array to a vector or
+reallocate that vector. Moving the chain itself can relocate inline
+descriptors. The underlying payloads stay in their allocations, but a
+cursor over the chain borrows descriptors to locate later chunks. A
+`bytes_view` derived from that cursor carries the same dependency.
+
+Finish a traversal before changing the chain. To retain a segment, copy
+its `bytes` handle. To resume after appending more input, record a byte
+offset, construct a new cursor and advance it to the saved offset.
 
 ### Splitting and allocation policy
 
@@ -381,9 +403,9 @@ implementation units import only the partitions they depend on:
 - **Narrow rebuilds**: Because `buffer.cc` does not import
   `:protocol` or `:chain`, modifying parser templates in `src/protocol.cppm`
   does not recompile the buffer implementation unit.
-- **Private `import std;`**: Every unit imports `std` privately rather than
-  `export import std;`, keeping standard library exports decoupled from
-  `mbytes`.
+- **Standard library visibility**. The partitions import `std` privately.
+  The primary module re-exports the four interface partitions. Consumers
+  that name standard library types should also write `import std;`.
 - **Internal adapter types and ADL**: Only public API declarations carry
   `export` inside `namespace mbytes`. Helper cursor types such as `chunk_cursor`
   and `input_chunks` remain unexported (callers bind them with `auto`), yet
