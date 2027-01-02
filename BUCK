@@ -13,7 +13,6 @@ cxx_module(
         "src/chain.cc",
         "src/chain.cppm",
         "src/mbytes.cppm",
-        "src/pool.cc",
         "src/protocol.cppm",
         "src/span.cppm",
     ],

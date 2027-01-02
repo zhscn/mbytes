@@ -14,8 +14,10 @@ void check(bool ok) {
 } // namespace
 int main() {
   mbytes::buffer_chain chain;
-  for (std::string_view text : {"head", "body", "tail"})
-    chain.append(mbytes::bytes::copy(std::as_bytes(std::span{text})));
+  using namespace std::literals;
+  check(mbytes::write_exact(chain, mbytes::as_byte_span("head"sv)));
+  chain.append(mbytes::bytes::from_static("body"sv));
+  check(mbytes::write_exact(chain, mbytes::as_byte_span("tail"sv)));
 
   mbytes::cursor input(chain);
   std::array<iovec, 2> vec{};

@@ -1,11 +1,9 @@
 cmake_minimum_required(VERSION 4.5)
 project(mbytes LANGUAGES CXX)
 
-find_package(Threads REQUIRED)
 add_library(mbytes STATIC)
 add_library(mbytes::mbytes ALIAS mbytes)
 target_compile_features(mbytes PUBLIC cxx_std_20)
-target_link_libraries(mbytes PRIVATE Threads::Threads)
 target_sources(mbytes
     PUBLIC FILE_SET headers TYPE HEADERS BASE_DIRS include
         FILES include/mbytes/ffi.h
@@ -13,7 +11,7 @@ target_sources(mbytes
         FILES src/mbytes.cppm src/span.cppm src/protocol.cppm
               src/buffer.cppm src/chain.cppm
     PRIVATE FILE_SET impl TYPE CXX_MODULES BASE_DIRS src
-        FILES src/buffer.cc src/chain.cc src/pool.cc)
+        FILES src/buffer.cc src/chain.cc)
 
 if(UNIX)
     add_library(mbytes_posix STATIC)
@@ -27,6 +25,7 @@ if(PROJECT_IS_TOP_LEVEL)
     add_executable(receive examples/receive.cc)
     target_link_libraries(receive PRIVATE mbytes)
     if(BUILD_TESTING)
+        find_package(Threads REQUIRED)
         add_executable(check tests/check.cc)
         target_link_libraries(check PRIVATE mbytes Threads::Threads)
         add_test(NAME buffers COMMAND check)

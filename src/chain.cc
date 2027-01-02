@@ -1,6 +1,7 @@
 module mbytes:chain.impl;
 
 import std;
+import :span;
 import :buffer;
 import :protocol;
 import :chain;
@@ -9,7 +10,11 @@ namespace mbytes {
 buffer_chain::buffer_chain(buffer_chain &&other) noexcept
     : local_(std::move(other.local_)), heap_(std::move(other.heap_)),
       count_(std::exchange(other.count_, 0)),
-      size_(std::exchange(other.size_, 0)) {}
+      size_(std::exchange(other.size_, 0)),
+      tail_(std::exchange(other.tail_, {})),
+      tail_owner_(std::move(other.tail_owner_)),
+      next_capacity_(std::exchange(other.next_capacity_, initial_capacity)),
+      resource_(other.resource_) {}
 
 buffer_chain &buffer_chain::operator=(buffer_chain &&other) noexcept {
   if (this != &other) {
@@ -17,8 +22,77 @@ buffer_chain &buffer_chain::operator=(buffer_chain &&other) noexcept {
     heap_ = std::move(other.heap_);
     count_ = std::exchange(other.count_, 0);
     size_ = std::exchange(other.size_, 0);
+    tail_ = std::exchange(other.tail_, {});
+    tail_owner_ = std::move(other.tail_owner_);
+    next_capacity_ = std::exchange(other.next_capacity_, initial_capacity);
+    resource_ = other.resource_;
   }
   return *this;
+}
+
+// An external segment can separate consecutive writes to the same allocation.
+// Only the logical last segment may grow, and only into its adjacent suffix.
+bool buffer_chain::can_extend() const noexcept {
+  if (!count_ || tail_.empty())
+    return false;
+  const auto &last = segments().back();
+  return last.owner_.get() == tail_owner_.get() &&
+         last.data() + last.size() == tail_.data();
+}
+
+mutable_byte_span buffer_chain::writable_tail() & noexcept {
+  if (!has_descriptor() && !can_extend())
+    return {};
+  return tail_.first(
+      std::min(tail_.size(), std::numeric_limits<std::size_t>::max() - size_));
+}
+
+mutable_byte_span buffer_chain::prepare(std::size_t minimum) & {
+  auto space = writable_tail();
+  if (space.size() >= minimum)
+    return space;
+  if (minimum > std::numeric_limits<std::size_t>::max() - size_)
+    invalid_buffer_range();
+
+  // Reserve the descriptor before publishing any part of a new segment.
+  if (tail_.size() < minimum) {
+    constexpr std::size_t limit = 128 * 1024;
+    auto capacity = std::max(next_capacity_, minimum);
+    auto next = resource_ ? bytes_mut::allocate(capacity, *resource_)
+                          : bytes_mut::allocate(capacity);
+    if (!has_descriptor())
+      grow(count_ + 1);
+    tail_ = next.writable_tail();
+    tail_owner_ = std::move(next.owner_);
+    next_capacity_ = 2 * std::min(capacity, limit / 2);
+  } else {
+    grow(count_ + 1);
+  }
+  return writable_tail();
+}
+
+bool buffer_chain::commit(std::size_t n) & noexcept {
+  if (!n)
+    return true;
+  if (n > tail_.size() || n > std::numeric_limits<std::size_t>::max() - size_)
+    return false;
+  auto *parts = heap_.empty() ? local_.data() : heap_.data();
+  if (can_extend()) {
+    auto &last = parts[count_ - 1];
+    last.view_ = {last.data(), last.size() + n};
+  } else {
+    if (!has_descriptor())
+      return false;
+    auto owner = n == tail_.size() ? std::move(tail_owner_) : tail_owner_;
+    parts[count_++] = bytes(tail_.first(n), std::move(owner));
+  }
+  tail_ = tail_.subspan(n);
+  if (tail_.empty()) {
+    tail_ = {};
+    tail_owner_ = {};
+  }
+  size_ += n;
+  return true;
 }
 
 bytes *buffer_chain::grow(std::size_t n) {
@@ -47,9 +121,10 @@ void buffer_chain::insert(bytes part, bool front) {
 buffer_chain buffer_chain::split_to(std::size_t n) {
   if (n > size_)
     invalid_buffer_range();
-  if (n == size_)
+  if (n && n == size_)
     return std::move(*this);
   buffer_chain prefix;
+  prefix.resource_ = resource_;
   if (!n)
     return prefix;
   auto *p = heap_.empty() ? local_.data() : heap_.data();

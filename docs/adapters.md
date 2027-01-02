@@ -5,7 +5,7 @@ Start by deciding whether the bytes outlive the current call:
 - **Synchronous parsing or encoding**: borrow the transport's existing memory
   through a cursor, `byte_input`, or `byte_sink` without allocating or copying.
 - **Deferred work or asynchronous I/O**: retain the backing storage via
-  `bytes::from_owner`, `bytes::adopt`, `buffer_pool`, or the transport's own
+  `bytes::from_owner`, `bytes::adopt`, `buffer_chain`, or the transport's own
   handle—a cursor or `bytes_view` only records a read position and never extends
   payload lifetime.
 
@@ -21,7 +21,7 @@ Start by deciding whether the bytes outlive the current call:
 | Standard library stream buffers (`std::streambuf`, `std::stringbuf`, `std::istream` / `std::ostream`) | `make_cursor(buf.view())`, zero-copy `std::streambuf` bridge, or staging `byte_input` / `byte_sink` | [Bridge `std::streambuf` and `iostream`](#5-bridge-stdstreambuf-and-iostream) |
 | Move-constructible owner or cache pin (`std::vector`, `rocksdb::PinnableSlice`, `hf3fs::DownwardBytes`) | `bytes::from_owner` / `bytes_mut::from_owner` | [Retain an External Owner](#6-retain-an-external-owner-with-from_owner) |
 | Raw span with a custom release hook (driver RX ring or custom pool slot) | `bytes::adopt` / `bytes_mut::adopt` | [Adopt Callback-Managed Memory](#7-adopt-callback-managed-memory) |
-| Custom arena (`std::pmr::memory_resource`) or preallocated DMA slab | `bytes_mut::allocate(..., resource, align)` or `buffer_pool(std::move(slab), slot_size)` | [Supply Custom Backing Storage](#8-supply-custom-backing-storage-and-async-lifetimes) |
+| Custom arena (`std::pmr::memory_resource`) or preallocated DMA slab | `bytes_mut::allocate(..., resource, align)` or `bytes_mut::adopt` | [Supply Custom Backing Storage](#8-supply-custom-backing-storage-and-async-lifetimes) |
 | Foreign code that keeps an mbytes buffer | `into_raw()` and `from_raw()` | [Transfer Ownership Across a C ABI](#9-transfer-ownership-across-a-c-abi) |
 
 The examples use C++20 modules. The C ABI example pairs a C++ caller with a C implementation.
@@ -631,25 +631,22 @@ Callback guarantees:
 
 ## 8. Supply Custom Backing Storage and Async Lifetimes
 
-### PMR Allocators vs. Exact-Size Slabs
+### Select storage for new blocks and external regions
 
-`mbytes` supports two ways to supply custom backing memory for buffers and
-`buffer_pool`:
+Use `buffer_chain(resource)` when the encoder needs to grow a message.
+Each new data block combines its payload and control block in one request
+to the resource. Budget for alignment and metadata when sizing an arena.
+An attached segment keeps its own allocator. The resource also backs a
+copy made by `chain.coalesce()`, unless the caller selects another resource
+with `chain.coalesce(other)`. Keep each resource alive through the last
+release and synchronize concurrent access when sharing it across threads.
 
-1. **`std::pmr::memory_resource` (`bytes_mut::allocate`, `bytes::copy`, `chain.coalesce`)**:
-   - Allocates both the payload and an internal `resource_block` in a single
-     request to the resource (see [examples/receive.cc](../examples/receive.cc)).
-   - When sizing a fixed-capacity arena (such as
-     `std::pmr::monotonic_buffer_resource`), budget extra bytes beyond the raw
-     payload capacity for alignment and the trailing control block.
-   - Keep the `memory_resource` and its backing memory alive until the final
-     slice or pool slot releases, and use a thread-safe resource if handles can
-     be destroyed concurrently across threads.
-2. **Exact-size external slabs (`from_owner` or `adopt` + `buffer_pool(std::move(slab), slot_size)`)**:
-   - Keeps control metadata on the heap *outside* the slab so 100% of an
-     exact-size page or DMA region remains usable for slots.
-   - Pass an uncommitted `bytes_mut` (`slab.size() == 0`) whose `capacity()` is
-     a positive exact multiple of `slot_size`.
+For a fixed receive region, wrap the transport's lease with
+`bytes_mut::from_owner` or supply the return callback to `bytes_mut::adopt`.
+The control block lives outside the region, so the entire capacity is usable.
+Use `split_off` for disjoint writers that share one lease. The lease lasts
+until all sibling regions and frozen slices are gone. If the transport
+recycles individual slots independently, give each slot its own lease.
 
 ### Asynchronous Sends and Registered Memory
 
@@ -683,7 +680,7 @@ the C functions.
 | `bytes` | `mbytes_raw` | Read the current range, narrow it, or clone it for another reader. |
 | `bytes_mut` | `mbytes_mut_raw` | Read or modify the initialized prefix, fill the remaining capacity, or freeze the writer. |
 
-### Pass a pool slot to C and take a slice back
+### Pass a writable buffer to C and take a slice back
 
 The C++ caller writes a one-byte tag. The C encoder consumes the writer,
 appends a byte and freezes the packet. A second C function borrows the
@@ -701,21 +698,24 @@ extern "C" mbytes_raw encode(mbytes_mut_raw writer) noexcept;
 extern "C" mbytes_raw payload(const mbytes_raw *packet) noexcept;
 
 int main() {
-    mbytes::buffer_pool pool(1, 64);
-    auto slot = pool.try_acquire();
-    if (!slot || !mbytes::write_be<std::uint8_t>(*slot, 1)) return 1;
+    std::array<std::byte, 64> storage{};
+    bool released = false;
+    auto writer = mbytes::bytes_mut::adopt(storage, [&]() noexcept {
+        released = true;
+    });
+    if (!mbytes::write_be<std::uint8_t>(writer, 1)) return 1;
 
-    auto packet = encode(std::move(*slot).into_raw());
+    auto packet = encode(std::move(writer).into_raw());
     auto body = mbytes::bytes::from_raw(payload(&packet));
     mbytes_raw_drop(&packet);
     if (body.size() != 1 || body.view()[0] != std::byte{42}) return 1;
-    if (pool.available() != 0) return 1;
+    if (released) return 1;
     body = {};
-    return pool.available() == 1 ? 0 : 1;
+    return released ? 0 : 1;
 }
 ```
 
-In `encode.c`, the encoder must consume the writer even when the slot is full.
+In `encode.c`, the encoder must consume the writer even when the buffer is full.
 The reader clones before adjusting its range so the caller retains the
 original packet.
 
@@ -756,8 +756,7 @@ mbytes_raw payload(const mbytes_raw *packet) {
 - Keep a mutable token exclusive. Preserve its pointer and capacity, including
   when a sibling owns another region of the same allocation. Only publish
   initialized bytes. `bytes_mut::from_raw` preserves spare capacity even when
-  `size == 0`. Freezing an empty writer releases its reference. The pool
-  recycles the slot once all sibling regions and slices have been released.
+  `size == 0`. Freezing an empty writer releases its reference.
 - A final drop can run the original disposer on the calling thread. Transfer
   tokens between threads only when the backing storage, release callback and
   allocator support this. Keep any borrowed memory resource alive through the

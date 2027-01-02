@@ -9,7 +9,7 @@ a database block cache pin, or a third-party `IOBuf` / `Cord`.
 `mbytes` avoids forcing parsers to depend on a specific container or copy
 fragments into contiguous scratch buffers by separating three concerns:
 
-1. **Storage lifetime** (`bytes`, `bytes_mut`, `buffer_pool`, `buffer_chain`) —
+1. **Storage lifetime** (`bytes`, `bytes_mut`, `buffer_chain`) —
    who owns a memory region and when it may be freed or recycled.
 2. **Read traversal and framing** (`byte_input`, `byte_cursor`, `bytes_view`,
    `reader_ref`) — where a reader stands in a byte stream and how far it is
@@ -131,7 +131,7 @@ Owning handles keep their hot data inline and share a minimal two-word
 
 Using an explicit `dispose` function pointer instead of virtual functions or
 `std::shared_ptr` eliminates vtable pointers and unused weak-reference counts
-while letting heap buffers, PMR buffers, external C++ owners, and pool slots
+while letting heap buffers, PMR buffers and external C++ owners
 each define their own teardown routine:
 
 - **Copying / slicing**: Non-empty copies and slices increment `refs` with
@@ -160,18 +160,18 @@ a live range between representations touches neither the payload nor the
 reference count. The C fields define the ABI independently of the C++ span
 layout.
 
-For example, a C++ parser can keep the header of a pooled packet and send
-the body to a foreign worker. The following counts assume a single slot
+For example, a C++ parser can keep the header of a packet and send
+the body to a foreign worker. The following counts assume a single allocation
 with no other references.
 
-| Operation | Live references to the slot |
+| Operation | Live references to the allocation |
 | --- | --- |
 | Freeze the packet and split off its header | 2 — header and body |
 | Transfer the body with `into_raw()` | 2 — header and body token |
 | Clone the body token for a second reader | 3 — header and two tokens |
 | Drop the second reader and restore the body with `from_raw()` | 2 — header and body |
 | Extend the header with the adjacent body | 2 — extended header and body |
-| Destroy both handles | 0 — the pool can reuse the slot |
+| Destroy both handles | 0 — the disposer runs |
 
 The same control block can also back disjoint writable regions after
 `bytes_mut::split_off`. Each writable token transfers exclusive access to
@@ -225,36 +225,49 @@ choose the control-block layout to match the allocator:
 
 ---
 
-## 3. Allocation-Free Pool Recycling (`src/pool.cc`)
+## 3. Growing a Chain During Encoding
 
-[`buffer_pool`](../src/pool.cc) manages a shared `state` (itself a
-`control_block`) containing:
+An encoder often writes a few fields, attaches a large payload and then
+writes a trailer. Allocating a block per field wastes space. Appending the
+trailer directly to the payload would require write access to storage
+that another reader may own.
 
-- One uncommitted `bytes_mut slab` covering `slots * slot_size` bytes.
-- A preallocated array `std::unique_ptr<slot[]> slots`, where every `slot`
-  inherits from `control_block` (`dispose = recycle`, initial `refs = 0`) and
-  carries a free-list pointer `next` plus an `owner_ref pool`.
-- A `std::mutex` guarding the intrusive free-list `head` and `free` count.
+`buffer_chain` tracks the logical sequence of immutable `bytes` separately
+from the unused suffix of its current write block. In this example the
+header and trailer occupy adjacent ranges of block A. The chain keeps the
+payload in its original block B.
 
-### Steady-State Acquisition and Safe Teardown
+```text
+Block A     [ header | trailer | writable suffix ]
+Block B     [ payload ]
+Wire order  [ A:header ] [ B:payload ] [ A:trailer ]
+```
 
-- **Zero heap traffic**: `try_acquire()` locks the mutex, pops `entry` from
-  `head`, sets `entry->refs` to `1` (`memory_order_relaxed`), assigns
-  `entry->pool = state_` (pinning the pool state), and computes the slot's
-  writable subspan from `(entry - slots.get()) * slot_size`.
-- **No reference cycles when idle**: Idle slots hold an empty `entry->pool`
-  reference. If all `buffer_pool` handles are destroyed while every slot is idle,
-  `state` and its `slab` are freed immediately.
-- **Race-free destruction when slots outlive the pool handle**: While a slot is
-  checked out, `entry->pool` keeps `state` (including the slab, the `slots`
-  array, and `pool->mutex`) alive even if the user drops all `buffer_pool`
-  objects. When the final slice of that slot drops, `slot::recycle` runs:
-  1. Moves `entry->pool` into a local variable `pin` *before* touching the pool.
-  2. Locks `pool->mutex`, pushes `entry` back onto `pool->head`, increments
-     `pool->free`, and unlocks `pool->mutex` (finishing all access to `entry`
-     before another thread could re-acquire it, or before `state` is destroyed).
-  3. Destroys `pin` *after* unlocking—so if `pin` held the very last reference
-     to `state`, the mutex is already unlocked before `delete state` destroys it.
+### Reserve space before publishing a field
+
+`prepare(minimum)` reserves both a contiguous window and any descriptor
+needed to publish it. It first tries the current block. New blocks start
+at 512 bytes and normally double up to 128 KiB. A larger contiguous
+request gets at least its requested size. Streaming copies use
+`prepare(1)` to fill the remaining space before growing. Existing payloads
+stay at their original addresses.
+
+`commit(n)` extends the last descriptor only when it shares the write
+block and ends at the start of the window. This updates the length in the
+chain while preserving the lengths of previously copied handles.
+Consecutive fields in the same segment incur no per-field reference count
+updates. After an external attachment, the next write starts a new segment
+in the reserved descriptor. The write window releases its reference when
+the block fills, so a split can transfer the last owner of a full block.
+
+### Splitting and allocation policy
+
+A partial `split_to(n)` keeps the writable suffix in the source. Taking all
+non-empty content moves the entire chain, including its write window.
+Splitting off zero bytes leaves the source unchanged. Both results use the
+same memory resource for future payload allocations. The descriptor vector
+uses its own standard allocator. An explicit `coalesce(resource)` selects
+the destination of that copy alone.
 
 ---
 
@@ -280,13 +293,10 @@ copying when possible, but virtual address adjacency (`left.data() + left.size()
   each other by the linker.
 - Two separately `adopt`ed spans can cover adjacent halves of an external array
   with independent release callbacks.
-- Two slots independently acquired from a `buffer_pool` can occupy neighboring
-  offsets in the slab, yet each slot returns to the free list independently via
-  its own `slot` control block.
 
-If `left.try_extend(right)` extended `left`'s span while dropping `right`,
-`right`'s pool slot or release callback could fire and overwrite the second half
-while `left` still reads it. Checking `owner_.get() != nullptr && owner_.get() ==
+If `left.try_extend(right)` accepted adjacent ranges with separate owners,
+dropping `right` could release the second half while `left` still reads it.
+Checking `owner_.get() != nullptr && owner_.get() ==
 suffix.owner_.get()` alongside pointer adjacency proves that both slices share
 the exact same control block and lifetime domain. When any pair in a
 `buffer_chain` fails `try_extend`, `coalesce()` allocates one fresh buffer and
@@ -304,18 +314,17 @@ implementation units import only the partitions they depend on:
 | --- | --- | --- | --- |
 | [`src/span.cppm`](../src/span.cppm) | Interface (`mbytes:span`) | `byte_span`, `mutable_byte_span`, `byte_range`, `as_byte_span` | `std` |
 | [`src/protocol.cppm`](../src/protocol.cppm) | Interface (`mbytes:protocol`) | Cursor/sink concepts, `from_chunks`, `bytes_view`, `reader_ref`, `writer_ref`, algorithms | `std`, `:span` |
-| [`src/buffer.cppm`](../src/buffer.cppm) | Interface (`mbytes:buffer`) | `bytes`, `bytes_mut`, `buffer_pool`, intrusive control blocks | `std`, `:span` |
+| [`src/buffer.cppm`](../src/buffer.cppm) | Interface (`mbytes:buffer`) | `bytes`, `bytes_mut`, intrusive control blocks | `std`, `:span` |
 | [`src/chain.cppm`](../src/chain.cppm) | Interface (`mbytes:chain`) | `buffer_chain`, `cursor`, `make_cursor` | `std`, `:span`, `:buffer`, `:protocol` |
 | [`src/buffer.cc`](../src/buffer.cc) | Impl (`mbytes:buffer.impl`) | Allocation layouts, slicing, splitting, freezing | `std`, `:span`, `:buffer` |
-| [`src/pool.cc`](../src/pool.cc) | Impl (`mbytes:pool.impl`) | Preallocated slot state and recycling | `std`, `:buffer` |
-| [`src/chain.cc`](../src/chain.cc) | Impl (`mbytes:chain.impl`) | Chain growth, splitting, coalescing, `cursor` stepping | `std`, `:buffer`, `:protocol`, `:chain` |
+| [`src/chain.cc`](../src/chain.cc) | Impl (`mbytes:chain.impl`) | Chain growth, splitting, coalescing, `cursor` stepping | `std`, `:span`, `:buffer`, `:protocol`, `:chain` |
 | [`src/posix.cppm`](../src/posix.cppm) | Interface (`mbytes.posix`) | Re-exports `mbytes`; provides `iov_batch` and `fill_iov` (`<sys/uio.h>` in GMF) | `std`, `mbytes` |
 
 ### Rebuild Isolation and Name Lookup (ADL)
 
-- **Narrow rebuilds**: Because `pool.cc` and `buffer.cc` do not import
+- **Narrow rebuilds**: Because `buffer.cc` does not import
   `:protocol` or `:chain`, modifying parser templates in `src/protocol.cppm`
-  does not recompile the buffer or pool implementation units.
+  does not recompile the buffer implementation unit.
 - **Private `import std;`**: Every unit imports `std` privately rather than
   `export import std;`, keeping standard library exports decoupled from
   `mbytes`.

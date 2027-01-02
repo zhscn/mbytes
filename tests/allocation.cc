@@ -92,15 +92,14 @@ int main() {
   }
   CHECK(calls == before);
 
-  buffer_pool pool(2, 64);
+  auto slot = bytes_mut::allocate(64);
   before = calls;
   {
-    auto slot = pool.try_acquire();
-    CHECK(slot && slot->append(as_byte_span("abcd"sv)));
-    auto *base = slot->view().data();
+    CHECK(slot.append(as_byte_span("abcd"sv)));
+    auto *base = slot.view().data();
     for (int i = 0; i < 10000; ++i)
-      *slot = bytes_mut::from_raw(std::move(*slot).into_raw());
-    auto writer = std::move(*slot).into_raw();
+      slot = bytes_mut::from_raw(std::move(slot).into_raw());
+    auto writer = std::move(slot).into_raw();
     auto token = mbytes_mut_raw_freeze(&writer);
     auto *owner = token.owner;
     for (int i = 0; i < 10000; ++i) {
@@ -112,18 +111,52 @@ int main() {
     }
     mbytes_raw_drop(&token);
   }
-  CHECK(pool.available() == 2 && calls == before);
-  for (int i = 0; i < 10000; ++i) {
-    auto slot = pool.try_acquire();
-    CHECK(slot && slot->append(as_byte_span("abcd"sv)));
-    auto data = std::move(*slot).freeze();
-    auto hold = data.slice(1, 2);
-    data = {};
-    CHECK(pool.available() == 1 && hold.size() == 2);
+  CHECK(calls == before);
+
+  buffer_chain chain;
+  auto window = chain.prepare(10000);
+  CHECK(window.size() >= 10000 && calls == before + 1);
+  before = calls;
+  for (int i = 0; i < 5000; ++i)
+    CHECK(write_be<std::uint8_t>(chain, 1));
+  chain.append(literal);
+  for (int i = 0; i < 5000; ++i)
+    CHECK(write_be<std::uint8_t>(chain, 2));
+  CHECK(chain.segment_count() == 3 && calls == before);
+  CHECK(chain.segments()[0].data() == window.data());
+  CHECK(chain.segments()[2].data() == window.data() + 5000);
+
+  buffer_chain many;
+  CHECK(write_exact(many, as_byte_span("a"sv)));
+  for (int i = 0; i < 3; ++i)
+    many.append(literal);
+  CHECK(many.segment_count() == 4);
+#ifdef __cpp_exceptions
+  fail_next = true;
+  try {
+    (void)many.prepare(1);
+    CHECK(false);
+  } catch (const std::bad_alloc &) {
+    CHECK(many.segment_count() == 4 && many.size() == 10);
   }
-  CHECK(pool.available() == 2 && calls == before);
+#endif
+  auto next = many.prepare(1);
+  before = calls;
+  next[0] = std::byte{7};
+  CHECK(many.commit(1) && many.segment_count() == 5 && calls == before);
+  CHECK(many.segments()[4].data() == many.segments()[0].data() + 1);
 
 #ifdef __cpp_exceptions
+  auto spare = many.writable_tail();
+  fail_next = true;
+  try {
+    (void)many.prepare(spare.size() + 1);
+    CHECK(false);
+  } catch (const std::bad_alloc &) {
+    CHECK(many.segment_count() == 5 && many.size() == 11);
+    CHECK(many.writable_tail().data() == spare.data());
+    CHECK(write_be<std::uint8_t>(many, 8));
+  }
   unsigned releases = 0;
   fail_next = true;
   try {

@@ -2,7 +2,7 @@
 
 `mbytes` is a C++20 module library for working with owned and fragmented byte
 buffers without unnecessary copies. It separates **buffer lifetime** (`bytes`,
-`bytes_mut`, `buffer_pool`, `buffer_chain`) from **byte traversal and output**
+`bytes_mut`, `buffer_chain`) from **byte traversal and output**
 (`cursor`, `from_chunks`, `bytes_view`, `byte_sink`, `reader_ref`, `writer_ref`),
 allowing one parser or encoder to operate over contiguous spans, reference-counted
 buffer chains, or a third-party transport's native descriptors.
@@ -22,8 +22,7 @@ buffer chains, or a third-party transport's native descriptors.
   `std::streambuf`, implementing custom cursors/sinks, and retaining external
   leases or DMA slots.
 - [Architecture and Design Notes](docs/design.md) — chunk-based cursor design,
-  intrusive reference counting, PMR memory layout, allocation-free pool
-  recycling, and C++20 module partitions.
+  intrusive reference counting, PMR memory layout, chain growth, and C++20 module partitions.
 - [Third-Party Interop Examples](examples/interop/README.md) — standalone builds
   integrating with Folly + Asio, ScyllaDB + Seastar, RocksDB + Abseil, and
   3FS + jemalloc.
@@ -64,52 +63,45 @@ int main() {
 }
 ```
 
-### 2. Receive into a pooled slot and share slices
+### 2. Write fields around an existing payload
 
-`buffer_pool` carves fixed-size `bytes_mut` slots out of a single slab and
-preallocates per-slot metadata so steady-state acquisition and release perform
-zero heap allocations. Freezing converts the initialized prefix into a shared,
-immutable `bytes` handle; the slot returns to the pool automatically once the
-last non-empty slice drops:
+A `buffer_chain` accepts both encoded fields and existing `bytes` handles.
+The encoder writes the length and status into one allocation. The chain
+places the payload between them in wire order and keeps its storage alive.
 
 ```cpp
 import std;
 import mbytes;
 
 int main() {
-    mbytes::buffer_pool pool(4, 4096);
+    using namespace std::literals;
+    auto payload = mbytes::bytes::from_static("abc"sv);
+    mbytes::buffer_chain frame;
+    if (!mbytes::write_be<std::uint16_t>(frame, 3)) return 1;
+    frame.append(std::move(payload));
+    if (!mbytes::write_be<std::uint8_t>(frame, 0)) return 1;
 
-    auto slot = pool.try_acquire();
-    if (!slot) return 1;
-
-    // Write directly into `writable_tail()` + `commit(n)`, or `append` a span.
-    constexpr std::array<std::byte, 5> frame{
-        std::byte{0}, std::byte{3},
-        std::byte{'a'}, std::byte{'b'}, std::byte{'c'},
-    };
-    if (!slot->append(frame)) return 1;
-
-    mbytes::bytes packet = std::move(*slot).freeze();
-    mbytes::bytes header = packet.split_to(2); // [0x00, 0x03], packet is now "abc"
-
-    // Both `header` and `packet` keep the underlying pool slot alive until dropped.
-    return (header.size() == 2 && packet.size() == 3) ? 0 : 1;
+    auto input = mbytes::make_cursor(frame);
+    if (input.read_be<std::uint16_t>() != 3) return 1;
+    auto body = mbytes::take_prefix(input, 3);
+    if (!body || mbytes::compare(*body, mbytes::make_cursor("abc"sv)) != 0)
+        return 1;
+    return input.read_be<std::uint8_t>() == 0 ? 0 : 1;
 }
 ```
 
-See [examples/receive.cc](examples/receive.cc) for a complete PMR-backed pool
-example modeling multiple asynchronous sends sharing one received payload.
+See [examples/receive.cc](examples/receive.cc) for a reply that uses a
+PMR arena for the encoded fields and forwards a received payload in place.
 
 ---
 
-## Buffer Ownership (`bytes`, `bytes_mut`, `buffer_pool`, `buffer_chain`)
+## Buffer Ownership (`bytes`, `bytes_mut`, `buffer_chain`)
 
 | Type | Role | Ownership & Threading |
 | --- | --- | --- |
 | `bytes` | Immutable view over shared storage (`data()`, `size()`, `view()`). Supports zero-copy `slice(offset, len)`, `split_to(n)`, `remove_prefix(n)`, and `try_extend(suffix)`. | Copyable; atomic intrusive refcount (`noexcept` copy/move). Empty and static handles skip refcounting. |
 | `bytes_mut` | Fixed-capacity writable buffer separating committed bytes (`size()`, `view()`) from spare space (`capacity()`, `writable_tail()`). Models `byte_sink`. | Move-only exclusive access. Convert to `bytes` via `std::move(buf).freeze()`. |
-| `buffer_pool` | Pool of fixed-size `bytes_mut` slots backed by one slab. `try_acquire()` returns `std::optional<bytes_mut>`; `available()` queries free slots. | Copyable handle sharing the pool state; `try_acquire()` and slot recycling are thread-safe. |
-| `buffer_chain` | Discontiguous queue of non-empty `bytes` segments (first 4 descriptors stored inline). Supports `append`, `prepend`, `split_to(n)`, and `coalesce()`. | Move-only. Segment payloads remain shared via `bytes`. |
+| `buffer_chain` | Growable `byte_sink` and sequence of immutable segments. Supports `append`, `prepend`, `split_to(n)` and `coalesce()`. | Move-only. One writer owns the spare capacity. Copies of published segments retain their original ranges. |
 
 ### Acquiring and Importing Storage
 
@@ -145,17 +137,33 @@ Choose how storage enters `mbytes` based on who allocates and frees it:
     or `bytes_mut::from_raw(std::move(token))` to take it back. Each transfer
     clears the source and keeps the existing storage and control block.
     See [FFI ownership rules](docs/adapters.md#9-transfer-ownership-across-a-c-abi).
-- **Fixed-slot pools**:
-  - `buffer_pool(slots, slot_size)` allocates its own slab, while
-    `buffer_pool(std::move(slab), slot_size)` partitions a caller-supplied
-    `bytes_mut` whose `size()` is `0` and whose `capacity()` is a positive
-    multiple of `slot_size`. Outstanding slots keep the pool's slab alive even
-    after all `buffer_pool` handles go out of scope.
 
-> **Tip — Small long-lived headers:** Any non-empty `bytes` slice retains its
-> backing allocation or pool slot. If you keep a small header indefinitely while
-> discarding the rest of a large receive slot, copy it with `bytes::copy(hdr.view())`
-> so the slot can return to the pool promptly.
+> **Small long-lived headers** — Each non-empty slice keeps the whole allocation
+> alive. Copy a header with `bytes::copy(hdr.view())` if the rest of a large
+> receive buffer should be released immediately.
+
+### Writing to a growing chain
+
+Use `buffer_chain chain;` for ordinary heap storage or
+`buffer_chain chain(resource);` to select a `std::pmr::memory_resource` for new
+data blocks and copies made by `coalesce()`. The resource must outlive the
+chain and all slices backed by it. The first four segment descriptors fit
+inline. Additional descriptors use a standard vector.
+
+- `chain.prepare(n)` reserves at least `n` contiguous bytes for one field.
+  It may allocate a data block or space for another descriptor.
+  `chain.writable_tail()` returns only the window available immediately and
+  can be empty even when the data block has spare capacity.
+- Fill the window and call `chain.commit(n)` with the initialized byte count.
+  A successful commit publishes the bytes immediately to `size()`, `segments()`
+  and new cursors. It never allocates. An oversized commit returns `false`
+  and leaves the chain unchanged.
+- Use `write_exact` to copy a contiguous field, `copy_to` to stream across
+  blocks, or `append(bytes)` to attach shared data. Later writes can reuse
+  spare space from before the attachment.
+- Discard borrowed windows, segment spans and cursors before modifying the
+  chain, including calling `prepare` again. To retain a segment independently,
+  copy its `bytes` handle.
 
 ### Writing, Splitting, and Coalescing
 
@@ -168,7 +176,7 @@ Choose how storage enters `mbytes` based on who allocates and frees it:
      `bytes_mut` (with capacity `n`), leaving the remaining committed bytes and
      spare capacity in `buf`.
    - `buf.split_off(offset)` splits capacity at `offset` (up to `capacity()`),
-     allowing one allocation or pool slot to be divided into disjoint writable
+     allowing one allocation to be divided into disjoint writable
      regions for concurrent receives before freezing.
    - Discard any raw `view()` or `writable_tail()` spans before splitting,
      moving, or freezing.
@@ -184,12 +192,14 @@ Choose how storage enters `mbytes` based on who allocates and frees it:
 
 ### Error Handling and Temporary Safety
 
-- Capacity checks (`commit`, `append`, `try_acquire`, cursor `advance` /
+- Capacity checks (`commit`, `bytes_mut::append`, cursor `advance` /
   `read_exact`) report exhaustion via `bool` or `std::optional` without throwing.
 - Precondition violations—out-of-range offsets in `slice`, `split_to`,
-  `split_off`, or `remove_prefix`, non-power-of-two PMR alignments, size
-  overflow, or invalid `buffer_pool` dimensions—throw `std::out_of_range` when
-  exceptions are enabled and call `std::abort()` under `-fno-exceptions`.
+  `split_off`, or `remove_prefix`, non-power-of-two PMR alignments, or size
+  overflow—throw `std::out_of_range` when exceptions are enabled and call
+  `std::abort()` under `-fno-exceptions`.
+- If allocation fails during `chain.prepare(n)`, the exception propagates
+  and previously committed segments remain intact.
 - `.data()`, `.view()`, and `buffer_chain::segments()` are deleted on rvalues to
   prevent dangling spans into temporary handles.
 
@@ -280,8 +290,8 @@ Key traversal and output operations:
   - `write_exact(sink, byte_span)`, `write_be<T>(sink, value)`, and
     `write_le<T>(sink, value)` reserve contiguous space via `prepare(sink, n)`
     and publish it with `sink.commit(n)` in one step, working on any `byte_sink`
-    (including `bytes_mut` and `writer_ref`). If space is insufficient, they
-    return `false` and leave the sink's published length unchanged.
+    (including `bytes_mut`, `buffer_chain` and `writer_ref`). If the sink returns
+    a short window, they return `false` and leave the published length unchanged.
   - `prepare(sink, minimum)` calls `sink.prepare(minimum)` if the sink supports
     on-demand growth, or falls back to `sink.writable_tail()`, returning an
     empty span if fewer than `minimum` contiguous bytes are available. Follow

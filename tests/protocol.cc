@@ -51,7 +51,8 @@ static_assert(forward_byte_cursor<cursor> && sized_byte_cursor<cursor>);
 static_assert(byte_cursor<reader_ref> && !forward_byte_cursor<reader_ref>);
 static_assert(!std::constructible_from<reader_ref, cursor &&>);
 static_assert(!std::constructible_from<cursor, std::vector<byte> &&>);
-static_assert(byte_sink<bytes_mut> && !byte_sink<bytes>);
+static_assert(byte_sink<bytes_mut> && byte_sink<buffer_chain> &&
+              !byte_sink<bytes>);
 
 static_assert(byte_sink<writer_ref> && !std::copy_constructible<writer_ref>);
 static_assert(!std::constructible_from<writer_ref, bytes_mut &&> &&

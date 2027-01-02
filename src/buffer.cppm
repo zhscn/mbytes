@@ -14,14 +14,12 @@ concept release_fn =
     std::is_nothrow_invocable_v<F &> && std::is_nothrow_move_constructible_v<F>;
 
 // A fresh block transfers its first strong reference to an owner_ref.
-// Idle pool slots start at zero and are rearmed under the pool mutex.
 struct control_block {
   using disposer = void (*)(control_block *) noexcept;
   std::atomic<std::size_t> refs;
   disposer dispose;
 
-  explicit control_block(disposer fn, std::size_t initial = 1) noexcept
-      : refs(initial), dispose(fn) {}
+  explicit control_block(disposer fn) noexcept : refs(1), dispose(fn) {}
 
   void retain() noexcept {
     if (refs.fetch_add(1, std::memory_order_relaxed) ==
@@ -112,12 +110,14 @@ template <class B, class T, class F> auto project_owner(T &&owner, F &project) {
 }
 
 export class bytes_mut;
+export class buffer_chain;
 
 export class bytes {
   byte_span view_;
   owner_ref owner_;
 
   friend class bytes_mut;
+  friend class buffer_chain;
   bytes(byte_span view, owner_ref owner) noexcept
       : view_(view), owner_(std::move(owner)) {}
 
@@ -179,7 +179,7 @@ export class bytes_mut {
   std::size_t size_ = 0;
   owner_ref owner_;
 
-  friend class buffer_pool;
+  friend class buffer_chain;
   bytes_mut(mutable_byte_span space, std::size_t n, owner_ref owner) noexcept
       : space_(space), size_(n), owner_(std::move(owner)) {}
 
@@ -236,14 +236,4 @@ public:
   [[nodiscard]] bytes freeze() && noexcept;
 };
 
-export class buffer_pool {
-  struct state;
-  owner_ref state_;
-
-public:
-  buffer_pool(std::size_t slots, std::size_t slot_size);
-  buffer_pool(bytes_mut slab, std::size_t slot_size);
-  [[nodiscard]] std::optional<bytes_mut> try_acquire() const;
-  std::size_t available() const;
-};
 } // namespace mbytes

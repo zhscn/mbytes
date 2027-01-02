@@ -132,13 +132,16 @@ void raw_sharing() {
   CHECK(releases == 1);
 }
 
-void raw_pool() {
-  buffer_pool pool(1, 8);
-  auto slot = pool.try_acquire();
-  CHECK(slot);
-  auto base = slot->writable_tail().data();
-  auto writer = std::move(*slot).into_raw();
-  CHECK(!slot->capacity() && !writer.size && writer.capacity == 8);
+void raw_writer() {
+  page storage{};
+  int releases = 0;
+  auto acquire = [&] {
+    return bytes_mut::adopt(storage, [&]() noexcept { ++releases; });
+  };
+  auto slot = acquire();
+  auto base = slot.writable_tail().data();
+  auto writer = std::move(slot).into_raw();
+  CHECK(!slot.capacity() && !writer.size && writer.capacity == 8);
   writer.data[writer.size++] = 'a';
   auto restored = bytes_mut::from_raw(std::move(writer));
   CHECK(!writer.owner && !writer.data && !writer.size && !writer.capacity);
@@ -156,21 +159,21 @@ void raw_pool() {
   CHECK(all.try_extend(bytes::from_raw(mbytes_raw_clone(&frozen))));
   CHECK(all.data() == base && std::ranges::equal(all.view(), raw("abcde")));
   all = {};
-  CHECK(pool.available() == 0);
+  CHECK(!releases);
   std::thread worker([token = std::exchange(frozen, {})]() mutable {
     mbytes_raw_drop(&token);
     CHECK(!token.owner && !token.size && !token.data);
   });
   worker.join();
-  CHECK(pool.available() == 1);
+  CHECK(releases == 1);
 
-  auto fresh = bytes_mut::from_raw(std::move(*pool.try_acquire()).into_raw());
-  CHECK(fresh.empty() && fresh.capacity() == 8 && pool.available() == 0);
+  auto fresh = bytes_mut::from_raw(acquire().into_raw());
+  CHECK(fresh.empty() && fresh.capacity() == 8 && releases == 1);
   auto unused = std::move(fresh).into_raw();
-  CHECK(!mbytes_mut_raw_freeze(&unused).owner && pool.available() == 1);
-  auto abandoned = std::move(*pool.try_acquire()).into_raw();
+  CHECK(!mbytes_mut_raw_freeze(&unused).owner && releases == 2);
+  auto abandoned = acquire().into_raw();
   mbytes_mut_raw_drop(&abandoned);
-  CHECK(!abandoned.owner && !abandoned.capacity && pool.available() == 1);
+  CHECK(!abandoned.owner && !abandoned.capacity && releases == 3);
 }
 
 void projections() {
@@ -214,13 +217,8 @@ void leased_slab() {
     auto slab = bytes_mut::from_owner(std::move(owner), [](auto &p) {
       return std::span{*p}.template last<4>();
     });
-    auto *base = slab.writable_tail().data();
-    buffer_pool pool(std::move(slab), 4);
-    auto slot = pool.try_acquire();
-    CHECK(slot && slot->writable_tail().data() == base);
-    CHECK(slot->append(raw("abcd")));
-    payload = std::move(*slot).freeze().slice(1, 2);
-    CHECK(!pool.try_acquire());
+    CHECK(slab.append(raw("abcd")));
+    payload = std::move(slab).freeze().slice(1, 2);
   }
   CHECK(!lifetime.expired() && std::ranges::equal(payload.view(), raw("bc")));
   payload = {};
@@ -311,6 +309,77 @@ void chains() {
   }
 }
 
+void chain_writes() {
+  buffer_chain out;
+  CHECK(out.writable_tail().empty() && out.prepare(0).empty());
+  CHECK(out.commit(0) && !out.commit(1));
+  auto start = out.prepare(3);
+  CHECK(start.size() == 512 && out.empty() && out.segments().empty());
+  CHECK(out.split_to(0).empty() && out.writable_tail().data() == start.data());
+  start[0] = byte{'a'};
+  CHECK(!out.commit(start.size() + 1) && out.empty());
+  CHECK(out.commit(1) && out.size() == 1);
+  auto saved = out.segments().front();
+  writer_ref writer(out);
+  CHECK(write_be<std::uint16_t>(writer, 0x6263));
+  CHECK(saved.size() == 1 && saved.data() == start.data());
+  CHECK(out.segment_count() == 1 && out.size() == 3);
+  auto external = bytes::copy(raw("def"));
+  out.append(external);
+  CHECK(write_le<std::uint16_t>(writer, 0x6867));
+  CHECK(out.segments()[1].data() == external.data());
+  CHECK(out.segments()[2].data() == start.data() + 3);
+  out.prepend(bytes::copy(raw("0")));
+  CHECK(write_exact(out, raw("ij")));
+  CHECK(out.segment_count() == 4);
+  CHECK(compare(make_cursor(out), make_cursor(raw("0abcdefghij"))) == 0);
+
+  auto prefix = out.split_to(8);
+  CHECK(write_exact(prefix, raw("!")));
+  CHECK(write_exact(out, raw("k")));
+  CHECK(out.segment_count() == 1 &&
+        out.segments()[0].data() == start.data() + 4);
+  CHECK(compare(make_cursor(prefix), make_cursor(raw("0abcdefg!"))) == 0);
+  CHECK(compare(make_cursor(out), make_cursor(raw("hijk"))) == 0);
+  auto all = out.split_to(out.size());
+  CHECK(out.empty() && out.writable_tail().empty());
+  CHECK(write_exact(out, raw("new")));
+  out = std::move(all);
+  CHECK(all.empty() && all.writable_tail().empty());
+  CHECK(write_exact(out, raw("l")) && out.segment_count() == 1);
+  CHECK(compare(make_cursor(out), make_cursor(raw("hijkl"))) == 0);
+}
+
+void chain_growth() {
+  buffer_chain out;
+  for (std::size_t i = 0; i < 10; ++i) {
+    auto dst = out.prepare(1);
+    CHECK(dst.size() == std::min<std::size_t>(512u << i, 128 * 1024));
+    std::ranges::fill(dst, byte(i));
+    CHECK(out.commit(dst.size()) && out.writable_tail().empty());
+    CHECK(out.segment_count() == i + 1);
+  }
+  auto large = out.prepare(200000);
+  CHECK(large.size() >= 200000 && out.segment_count() == 10);
+  large.front() = byte{42};
+  CHECK(out.commit(1));
+  auto prefix = out.split_to(out.size() - 1);
+  CHECK(prefix.segment_count() == 10 && out.size() == 1);
+  for (std::size_t i = 0; i < 10; ++i) {
+    auto part = prefix.segments()[i].view();
+    CHECK(part.front() == byte(i) && part.back() == byte(i));
+  }
+  CHECK(write_be<std::uint8_t>(out, 7) && out.segment_count() == 1);
+  CHECK(out.segments()[0].data() == large.data());
+
+  std::string text(300000, 'x');
+  auto input = make_cursor(text);
+  buffer_chain copied;
+  CHECK(copy_to(input, copied) == text.size() && input.chunk().empty());
+  CHECK(copied.segment_count() > 4);
+  CHECK(compare(make_cursor(copied), make_cursor(text)) == 0);
+}
+
 struct tracking_resource : std::pmr::memory_resource {
   void *live = nullptr;
   std::size_t capacity = 0, alignment = 0;
@@ -356,20 +425,42 @@ void resources() {
 
   bytes held;
   {
-    buffer_pool pool(bytes_mut::allocate(128, resource, 64), 64);
-    CHECK(resource.capacity > 128 && resource.alignment == 64);
-    auto first = pool.try_acquire();
-    auto next = pool.try_acquire();
-    CHECK(first && next && !pool.try_acquire());
-    CHECK(first->writable_tail().data() != next->writable_tail().data());
-    CHECK(first->append(raw("keep")));
-    held = std::move(*first).freeze().slice(1, 3);
-    next.reset();
-    CHECK(pool.available() == 1);
+    buffer_chain out(resource);
+    CHECK(write_exact(out, raw("keep")));
+    CHECK(out.segments().front().data() == resource.live);
+    held = out.segments().front().slice(1, 3);
   }
   CHECK(resource.live && std::ranges::equal(held.view(), raw("eep")));
   held = {};
   CHECK(!resource.live && resource.allocations == 3);
+  {
+    buffer_chain out(resource);
+    auto full = out.prepare(200000);
+    std::ranges::fill(full, byte{1});
+    CHECK(out.commit(full.size()));
+    out.append(bytes::copy(raw("suffix")));
+    auto prefix = out.split_to(full.size());
+    CHECK(resource.live && out.size() == 6);
+    prefix = {};
+    CHECK(!resource.live);
+    CHECK(out.prepare(1).size() == 128 * 1024);
+  }
+  {
+    buffer_chain out(resource);
+    out.append(bytes::copy(raw("a")));
+    out.append(bytes::copy(raw("b")));
+    auto joined = out.coalesce();
+    CHECK(joined.data() == resource.live);
+    joined = {};
+    auto prefix = out.split_to(1);
+    CHECK(write_exact(prefix, raw("c")));
+    CHECK(prefix.segments().back().data() == resource.live);
+    tracking_resource other;
+    auto result = prefix.coalesce(other);
+    CHECK(result.data() == other.live &&
+          std::ranges::equal(result.view(), raw("ac")));
+  }
+  CHECK(!resource.live);
   for (std::size_t alignment : {1u, 8u, 64u, 4096u}) {
     auto odd = bytes_mut::allocate(37, resource, alignment);
     auto *p = odd.writable_tail().data();
@@ -407,127 +498,39 @@ void parsing() {
   CHECK(cursor(owner).read_le<std::uint64_t>() == 0xff07060504030280ULL);
 }
 
-void pool_lifetimes() {
-  std::array<byte, 128> backing{};
-  std::atomic<int> returns{};
-  bytes pending;
-  {
-    auto slab = bytes_mut::adopt(backing, [&]() noexcept { ++returns; });
-    buffer_pool pool(std::move(slab), 64);
-    auto other = pool;
-    auto a = pool.try_acquire();
-    auto b = other.try_acquire();
-    CHECK(a && b && !pool.try_acquire());
-    CHECK(a->append(raw("a")) && b->append(raw("b")));
-    pending = std::move(*a).freeze();
-    CHECK(pool.available() == 0 && other.available() == 0);
-    b.reset();
-    CHECK(other.available() == 1);
-  }
-  CHECK(returns == 0);
-  std::thread last([part = std::move(pending)]() mutable {
-    CHECK(part.view().front() == byte{'a'});
-    part = {};
-  });
-  last.join();
-  CHECK(returns == 1);
-}
-
-void concurrent_pool() {
-  buffer_pool pool(4, 64);
-  std::atomic<int> occupied[4]{};
-  std::array<std::thread, 6> workers;
-  std::array<byte *, 4> addresses{};
-  {
-    std::array<std::optional<bytes_mut>, 4> slots;
-    for (std::size_t i = 0; i < slots.size(); ++i) {
-      slots[i] = pool.try_acquire();
-      CHECK(slots[i]);
-      addresses[i] = slots[i]->writable_tail().data();
-    }
-  }
-  for (auto &worker : workers) {
-    worker = std::thread([&, local = pool] {
-      for (unsigned i = 0; i < 2000; ++i) {
-        auto slot = local.try_acquire();
-        if (!slot) {
-          std::this_thread::yield();
-          continue;
-        }
-        auto *p = slot->writable_tail().data();
-        auto at = std::ranges::find(addresses, p);
-        CHECK(at != addresses.end());
-        auto &used = occupied[at - addresses.begin()];
-        CHECK(++used == 1);
-        *p = byte(i);
-        CHECK(slot->commit(1));
-        auto value = std::move(*slot).freeze();
-        auto copy = value.slice(0, 1);
-        value = {};
-        CHECK(copy.view().front() == byte(i));
-        CHECK(--used == 0);
-      }
-    });
-  }
-  for (auto &worker : workers)
-    worker.join();
-  CHECK(pool.available() == 4);
-}
-
 void concurrent_receives() {
-  buffer_pool pool(1, 128);
-  auto first = pool.try_acquire();
-  auto second = first->split_off(64);
+  auto first = bytes_mut::allocate(128);
+  auto second = first.split_off(64);
   std::thread completion([part = std::move(second)]() mutable {
     CHECK(part.append(raw("second")));
     auto done = std::move(part).freeze();
     CHECK(std::ranges::equal(done.view(), raw("second")));
   });
-  CHECK(first->append(raw("first")));
-  auto held = std::move(*first).freeze();
+  CHECK(first.append(raw("first")));
+  auto held = std::move(first).freeze();
   completion.join();
-  CHECK(!pool.try_acquire() && std::ranges::equal(held.view(), raw("first")));
-  held = {};
-  CHECK(pool.available() == 1);
+  CHECK(std::ranges::equal(held.view(), raw("first")));
 }
 
 void in_flight() {
-  buffer_pool pool(2, 4096);
-  auto receive = pool.try_acquire();
-  auto reserved = pool.try_acquire();
-  CHECK(receive && reserved && !pool.try_acquire());
-  auto address = receive->writable_tail().data();
-  CHECK(receive->append(raw("headerpayload")));
-  auto prefix = std::move(receive->split_to(6)).freeze();
-  auto payload = std::move(*receive).freeze();
-  CHECK(payload.data() == address + 6);
-
-  struct send {
-    bytes input;
-    bool waiting = true;
-  };
-  std::optional<send> first{send{payload}}, second{send{payload}};
-  payload = {};
-  first->waiting = false;
-  second.reset();
-  CHECK(!pool.try_acquire());
-  prefix = {};
-  CHECK(!pool.try_acquire() && !first->waiting);
-  CHECK(std::ranges::equal(first->input.view(), raw("payload")));
-  std::thread completion(
-      [pending = std::move(first)]() mutable { pending.reset(); });
+  std::array<byte, 64> storage{};
+  int releases = 0;
+  auto receive = bytes_mut::adopt(storage, [&]() noexcept { ++releases; });
+  CHECK(receive.append(raw("payload")));
+  buffer_chain chain;
+  CHECK(write_exact(chain, raw("header")));
+  chain.append(std::move(receive).freeze());
+  auto snapshot = chain.segments().front();
+  auto pending = chain.segments().back();
+  CHECK(write_exact(chain, raw("trailer")));
+  CHECK(std::ranges::equal(snapshot.view(), raw("header")));
+  chain = {};
+  CHECK(!releases);
+  std::thread completion([part = std::move(pending)] {
+    CHECK(std::ranges::equal(part.view(), raw("payload")));
+  });
   completion.join();
-  auto reused = pool.try_acquire();
-  CHECK(reused && reused->empty() && reused->writable_tail().data() == address);
-  reserved.reset();
-  CHECK(pool.available() == 1);
-  auto survivor = []() {
-    buffer_pool local(1, 8);
-    auto slot = local.try_acquire();
-    CHECK(slot->append(raw("survive")));
-    return std::move(*slot).freeze();
-  }();
-  CHECK(std::ranges::equal(survivor.view(), raw("survive")));
+  CHECK(releases == 1);
 }
 
 #ifdef __cpp_exceptions
@@ -567,19 +570,8 @@ void bounds() {
   invalid([&] {
     (void)bytes_mut::allocate(huge, *std::pmr::null_memory_resource());
   });
-  invalid([&] { buffer_pool pool(huge, 2); });
-  invalid([] { buffer_pool pool(0, 16); });
-  invalid([] { buffer_pool pool(bytes_mut{}, 1); });
-  invalid([] { buffer_pool pool(bytes_mut::allocate(7), 4); });
-  invalid([] { buffer_pool pool(bytes_mut::allocate(8), 0); });
-  invalid([] {
-    auto slab = bytes_mut::allocate(8);
-    CHECK(slab.append(raw("a")));
-    buffer_pool pool(std::move(slab), 4);
-  });
-  invalid([] {
-    (void)bytes_mut::allocate(4, *std::pmr::null_memory_resource(), 3);
-  });
+  invalid([&] { (void)chain.prepare(huge); });
+  CHECK(chain.size() == 4 && chain.segment_count() == 1);
 }
 #endif
 } // namespace
@@ -587,16 +579,16 @@ int main() {
   static_data();
   sharing();
   raw_sharing();
-  raw_pool();
+  raw_writer();
   projections();
   leased_slab();
   adjacent();
   resources();
   split_writes();
   chains();
+  chain_writes();
+  chain_growth();
   parsing();
-  pool_lifetimes();
-  concurrent_pool();
   concurrent_receives();
   in_flight();
 #ifdef __cpp_exceptions

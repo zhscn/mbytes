@@ -8,17 +8,30 @@ import :protocol;
 namespace mbytes {
 export class buffer_chain {
   static constexpr std::size_t inline_count = 4;
+  static constexpr std::size_t initial_capacity = 512;
   std::array<bytes, inline_count> local_;
   std::vector<bytes> heap_;
   std::size_t count_ = 0;
   std::size_t size_ = 0;
+  // Only the uncommitted suffix is writable. Published segments hold their
+  // own references, so a split can release a full block independently.
+  mutable_byte_span tail_;
+  owner_ref tail_owner_;
+  std::size_t next_capacity_ = initial_capacity;
+  std::pmr::memory_resource *resource_ = nullptr;
 
+  bool can_extend() const noexcept;
+  bool has_descriptor() const noexcept {
+    return count_ < (heap_.empty() ? inline_count : heap_.size());
+  }
   bytes *grow(std::size_t n);
   void insert(bytes part, bool front);
   bytes coalesce_impl(std::pmr::memory_resource *resource) const;
 
 public:
   buffer_chain() = default;
+  explicit buffer_chain(std::pmr::memory_resource &resource) noexcept
+      : resource_(&resource) {}
   buffer_chain(const buffer_chain &) = delete;
   buffer_chain &operator=(const buffer_chain &) = delete;
   buffer_chain(buffer_chain &&other) noexcept;
@@ -32,10 +45,14 @@ public:
   std::size_t size() const noexcept { return size_; }
   bool empty() const noexcept { return size_ == 0; }
 
+  [[nodiscard]] mutable_byte_span writable_tail() & noexcept;
+  [[nodiscard]] mutable_byte_span prepare(std::size_t minimum) &;
+  [[nodiscard]] bool commit(std::size_t n) & noexcept;
+
   void append(bytes part) { insert(std::move(part), false); }
   void prepend(bytes part) { insert(std::move(part), true); }
   [[nodiscard]] buffer_chain split_to(std::size_t n);
-  [[nodiscard]] bytes coalesce() const { return coalesce_impl(nullptr); }
+  [[nodiscard]] bytes coalesce() const { return coalesce_impl(resource_); }
   [[nodiscard]] bytes coalesce(std::pmr::memory_resource &resource) const {
     return coalesce_impl(&resource);
   }
